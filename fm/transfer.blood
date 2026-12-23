@@ -1,0 +1,192 @@
+/// Copying and moving files. Nothing here ever overwrites or deletes an existing file.
+namespace fm
+
+/// Bytes copied between two progress reports at most.
+const COPY_STEP: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub enum Conflict { KeepBoth, Skip }
+
+@derive(Copy, Eq)
+pub enum Outcome { Done, Skipped }
+
+/// The destination is the source folder or inside it.
+@derive(Eq, std.Show)
+pub struct IntoItself { pub path: str }
+
+/// A device, socket or pipe, which has no contents to copy.
+@derive(Eq, std.Show)
+pub struct NotCopyable { pub path: str }
+
+/// `photo.jpg` with `n` 2 is `photo (2).jpg`. A leading dot is part of the name, not an extension.
+pub fn numbered_name(name: str, n: u64) -> str {
+    let dot = name.len()
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    let stem: view str = name[0..dot]
+    let ext: view str = name[dot..name.len()]
+    "${stem} (${n})${ext}"
+}
+
+/// A path in `dir` for `name` that isn't taken yet.
+pub fn free_path(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = std.path.join(dir, numbered_name(name, n))
+        n += 1
+    }
+    move path
+}
+
+priv fn is_inside(path: str, dir: str) -> bool {
+    path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "${dir}/" })
+}
+
+/// Copies one regular file, never onto an existing one. A copy that stops half way is removed.
+priv fn copy_file(from: str, to: str, meta: std.sys.Stat, mut j: Job) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Canceled } {
+    let src = std.sys.Fs.open(from, .Read)?
+    defer std.sys.close_quiet(move src)
+    let dst = std.sys.Fs.open(to, .CreateNew)?
+    let whole = false
+    defer { if !whole { let _ = try std.sys.Fs.remove(to) } }
+    defer std.sys.close_quiet(move dst)
+    let buf = std.bytes.Bytes.with_capacity(COPY_STEP)
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(src, mut buf, COPY_STEP)?
+        if n == 0 { break }
+        std.sys.Fs.write_all(dst, buf.view_of())?
+        j.seen.done += n
+        j.tick(false)?
+    }
+    // Some file systems keep neither permissions nor times; the contents are what matters.
+    if meta.mode != 0 { let _ = try std.sys.set_file_mode(dst, meta.mode.to_u32() & 511) }
+    if j.durable { std.sys.Fs.sync(dst, .Stable)? }
+    let _ = try std.sys.Fs.set_times_fd(dst, .Omit, .At { value: meta.modified })
+    whole = true
+}
+
+priv fn copy_tree(from: str, to: str, mut j: Job) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, NotCopyable, Canceled } {
+    j.seen.name = std.path.file_name(from) ?? ""
+    j.tick(false)?
+    let meta = std.sys.Fs.stat(from)?
+    match meta.kind {
+        .File => copy_file(from, to, meta, mut j)?
+        .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+        .Dir => {
+            std.sys.Fs.create_dir_mode(to, 493)?
+            for item in std.sys.Fs.list(from)? {
+                copy_tree(std.path.join(from, item.name), std.path.join(to, item.name), mut j)?
+            }
+        }
+        .Other => fail NotCopyable { path: from.clone() }
+    }
+}
+
+priv fn target_for(from: str, dir: str, on_conflict: Conflict) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, IntoItself } {
+    let real_from = std.sys.Fs.resolve(from)?
+    let real_dir = std.sys.Fs.resolve(dir)?
+    let kind = std.sys.Fs.stat(from)?.kind
+    if kind == std.sys.FileKind.Dir && is_inside(real_dir, real_from) { fail IntoItself { path: from.clone() } }
+    let name = std.path.file_name(from) ?? "file"
+    let plain = std.path.join(dir, name)
+    if !std.sys.Fs.exists(plain)? { return .Some(move plain) }
+    match on_conflict {
+        .Skip => .None
+        .KeepBoth => .Some(free_path(dir, name)?)
+    }
+}
+
+/// Copies a file or a whole folder into `dir`.
+pub fn copy_into(from: str, dir: str, on_conflict: Conflict, mut j: Job) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, IntoItself, NotCopyable, Canceled } {
+    let .Some(to) = target_for(from, dir, on_conflict)? else { return .Skipped }
+    copy_tree(from, to, mut j)?
+    .Done
+}
+
+/// The copy differs from the original, so the original stays.
+@derive(Eq, std.Show)
+pub struct NotSame { pub path: str }
+
+priv fn same_file(a: str, b: str, mut j: Job) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Canceled } {
+    let x = std.sys.Fs.open(a, .Read)?
+    defer std.sys.close_quiet(move x)
+    let y = std.sys.Fs.open(b, .Read)?
+    defer std.sys.close_quiet(move y)
+    if std.sys.Fs.size(x)? != std.sys.Fs.size(y)? { return false }
+    let p = std.bytes.Bytes.with_capacity(COPY_STEP)
+    let q = std.bytes.Bytes.with_capacity(COPY_STEP)
+    let at: u64 = 0
+    while true {
+        p.clear()
+        q.clear()
+        let n = std.sys.Fs.read_at(x, at, COPY_STEP, mut p)?
+        let m = std.sys.Fs.read_at(y, at, COPY_STEP, mut q)?
+        if n != m || p.view_of() != q.view_of() { return false }
+        if n == 0 { return true }
+        at += n
+        j.seen.done += n
+        j.tick(false)?
+    }
+    true
+}
+
+/// Fails unless everything under `from` is under `to` with the same contents.
+priv fn check_tree(from: str, to: str, mut j: Job) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, NotSame, Canceled } {
+    let kind = std.sys.Fs.stat(from)?.kind
+    if std.sys.Fs.stat(to)?.kind != kind { fail NotSame { path: from.clone() } }
+    match kind {
+        .File => if !same_file(from, to, mut j)? { fail NotSame { path: from.clone() } }
+        .Symlink => if std.sys.Fs.read_link(from)? != std.sys.Fs.read_link(to)? { fail NotSame { path: from.clone() } }
+        _ => for item in std.sys.Fs.list(from)? {
+            check_tree(std.path.join(from, item.name), std.path.join(to, item.name), mut j)?
+        }
+    }
+}
+
+/// Removes what `to` has a copy of. A file that appeared meanwhile stays, and so does its folder.
+priv fn drop_original(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, NotSame } {
+    let meta = std.sys.Fs.stat(from)?
+    let copy = std.sys.Fs.stat(to)?
+    if meta.kind == std.sys.FileKind.Dir {
+        for item in std.sys.Fs.list(from)? {
+            let twin = std.path.join(to, item.name)
+            if !std.sys.Fs.exists(twin)? { fail NotSame { path: std.path.join(from, item.name) } }
+            drop_original(std.path.join(from, item.name), twin)?
+        }
+    } else if meta.kind != copy.kind || (meta.kind == std.sys.FileKind.File && meta.len != copy.len) {
+        fail NotSame { path: from.clone() }
+    }
+    std.sys.Fs.remove(from)?
+}
+
+/// Moves to another disk: copies, compares every byte, and only then removes the original.
+pub fn move_by_copy(from: str, to: str, mut j: Job)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, NotCopyable, NotSame, Canceled } {
+    j.durable = true
+    copy_tree(from, to, mut j)?
+    j.durable = false
+    check_tree(from, to, mut j)?
+    drop_original(from, to)?
+}
+
+/// Whether `a` and `b` are on the same disk, so a move is only a rename.
+pub fn same_disk(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(a)?.dev == std.sys.Fs.stat(b)?.dev } catch { std.sys.IoError { .. } => true }
+}
+
+/// Moves a file or folder into `dir`.
+pub fn move_into(from: str, dir: str, on_conflict: Conflict, mut j: Job) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, IntoItself, NotCopyable, NotSame, Canceled } {
+    if (std.path.parent(from) ?? "") == dir { return .Skipped }
+    let .Some(to) = target_for(from, dir, on_conflict)? else { return .Skipped }
+    try { std.sys.Fs.rename(from, to)? } catch {
+        // 18 is EXDEV: another file system.
+        std.sys.IoError { kind, path } => if kind is .Other { code } && code == 18 { move_by_copy(from, to, mut j)? } else { fail std.sys.IoError { kind, path: path.clone() } }
+    }
+    .Done
+}

@@ -1,0 +1,116 @@
+/// One paste: what to bring where, and how far it got. A separate process runs it (`fm.app.work`),
+/// so the window reads the progress from a file and cancels by creating another.
+namespace fm
+
+@derive(Copy, Eq)
+pub enum Phase { Running, Done, Canceled, Failed }
+
+@derive(Eq, std.Show)
+pub struct Canceled {}
+
+pub struct JobSpec { pub paths: Vec<str>, pub into: str, pub moving: bool }
+
+pub struct Progress {
+    pub phase: Phase = .Running
+    /// The working process, 0 until it starts.
+    pub pid: u64 = 0
+    pub done: u64 = 0
+    pub total: u64 = 0
+    /// Pasted top-level files and folders.
+    pub items: u64 = 0
+    pub name: str = ""
+    pub trouble: str = ""
+}
+
+/// `dir` holds the progress file; empty `dir` reports nowhere.
+pub struct Job { pub dir: str = "", pub seen: Progress = Progress {}, pub last_ns: u64 = 0, pub durable: bool = false }
+
+const REPORT_NS: u64 = 100_000_000
+
+priv fn phase_word(p: Phase) -> str {
+    match p { .Running => "running", .Done => "done", .Canceled => "canceled", .Failed => "failed" }
+}
+
+pub fn Progress.text(p: Progress) -> str {
+    let name = p.name.replace("\n", " ")
+    "${phase_word(p.phase)}\n${p.pid}\n${p.done}\n${p.total}\n${p.items}\n${name}\n${p.trouble}\n"
+}
+
+pub fn parse_progress(text: str) -> Option<Progress> {
+    let l = text.lines()
+    if l.len() < 7 { return .None }
+    let phase: Phase = if l[0] == "done" { .Done } else if l[0] == "canceled" { .Canceled } else if l[0] == "failed" { .Failed } else { .Running }
+    .Some(Progress {
+        phase, pid: std.num.parse_u64(l[1]) ?? 0, done: std.num.parse_u64(l[2]) ?? 0, total: std.num.parse_u64(l[3]) ?? 0
+        items: std.num.parse_u64(l[4]) ?? 0, name: l[5].clone(), trouble: l[6].clone()
+    })
+}
+
+priv fn report(j: Job) needs { std.sys.Fs } {
+    if j.dir.is_empty() { return }
+    let _ = try std.sys.write_text(std.path.join(j.dir, "progress"), j.seen.text())
+}
+
+/// Reports at most ten times a second, and stops the job when the window asked for that.
+fn Job.tick(mut j: Job, now: bool) needs { std.sys.Fs, std.sys.Clock } fails { Canceled } {
+    if j.dir.is_empty() { return }
+    let t = std.sys.Clock.now()
+    if !now && t - j.last_ns < REPORT_NS { return }
+    j.last_ns = t
+    report(j)
+    if std.sys.Fs.exists(std.path.join(j.dir, "cancel")) ?? false { fail Canceled {} }
+}
+
+/// Adds up the bytes under `path`. What can't be read counts as nothing; copying will say why.
+priv fn measure(path: str, mut j: Job) needs { std.sys.Fs, std.sys.Clock } fails { Canceled } {
+    j.tick(false)?
+    let meta = try std.sys.Fs.stat(path)
+    let .Ok(st) = meta else { return }
+    if st.kind == std.sys.FileKind.File { j.seen.total += st.len }
+    if st.kind == std.sys.FileKind.Dir {
+        let inside = try std.sys.Fs.list(path)
+        let .Ok(items) = inside else { return }
+        for item in items { measure(std.path.join(path, item.name), mut j)? }
+    }
+}
+
+pub fn explain(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "файл не найден"
+        .Denied => "нет прав"
+        .Exists => "имя уже занято"
+        .Other { code } if code == 28 => "на диске нет места"
+        .Other { code } if code == 30 => "диск только для чтения"
+        _ => kind.message()
+    }
+}
+
+/// Pastes everything in `spec`. One file that fails doesn't stop the others.
+pub fn run_job(spec: JobSpec, mut j: Job) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        j.tick(true)?
+        for path in spec.paths {
+            if !spec.moving || !same_disk(path, spec.into) { measure(path, mut j)? }
+        }
+        // Every byte is copied, then compared.
+        if spec.moving { j.seen.total *= 2 }
+        for path in spec.paths {
+            let name = std.path.file_name(path) ?? path.clone()
+            try {
+                let out = if spec.moving { move_into(path, spec.into, .KeepBoth, mut j)? } else { copy_into(path, spec.into, .KeepBoth, mut j)? }
+                if out == Outcome.Done { j.seen.items += 1 }
+            } catch {
+                std.sys.IoError { kind, .. } => j.seen.trouble = "$name: ${explain(kind)}"
+                IntoItself { .. } => j.seen.trouble = "Нельзя вставить папку в саму себя"
+                NotCopyable { .. } => j.seen.trouble = "$name: такой объект нельзя скопировать"
+                NotSame { .. } => j.seen.trouble = "$name: копия не совпала, оригинал не тронут"
+                Canceled {} => fail Canceled {}
+            }
+        }
+        j.seen.trouble = j.seen.trouble.replace("\n", " ")
+        j.seen.phase = if j.seen.trouble.is_empty() { .Done } else { .Failed }
+    } catch {
+        Canceled {} => j.seen.phase = .Canceled
+    }
+    report(j)
+}

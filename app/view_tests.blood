@@ -1,0 +1,121 @@
+/// The real window code, driven by real input events, without a screen.
+namespace fm.app
+
+priv fn many() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 100..200u64 { std.sys.write_text("/f${i}.txt", "x")? }
+    let a = App.new("/")
+    a.load()
+    move a
+}
+
+test "the wheel over a file scrolls the list, down and back up" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: 24.0 }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert a.scroll == ROW_H * 3.0
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: -24.0 }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert a.scroll == 0.0
+    }
+}
+
+test "clicking a row selects it" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Down { x: 600.0, y: BAR_H + HEAD_H + ROW_H * 2.5 }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert (a.selected ?? 99) == 2
+    }
+}
+
+test "a small window still scrolls to the last file" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        update(mut a, .Scroll { dy: 99999.0, view: Area { w: 856.0, h: 300.0 } })
+        assert a.scroll == 100.0 * ROW_H - 300.0
+    }
+}
+
+test "clicking a sidebar folder opens it" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        std.sys.Fs.make_dir_all("/music")?
+        a.places = [Place { name: "Музыка", path: "/music" }]
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        for down in [true, false] {
+            let ev: ui.Input = if down { .Down { x: 100.0, y: 52.0 } } else { .Up { x: 100.0, y: 52.0 } }
+            w.input_with(mut a, ev, draw) { mut a, move msg, move cmds =>
+                update(mut a, move msg)
+                move cmds
+            }
+        }
+        assert a.hist.current == "/music"
+    }
+}
+
+test "Enter in the new folder prompt creates the folder" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        update(mut a, .NewFolder)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Focus { id: prompt_field() }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Key { key: .Enter }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert a.prompt is .None
+        assert std.sys.Fs.exists("/Новая папка")?
+    }
+}
+
+test "Escape closes the prompt" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        update(mut a, .NewFolder)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Key { key: .Escape }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert a.prompt is .None
+    }
+}
+
+test "Escape closes the menu" {
+    provide { std.sys.MemFs } {
+        let a = many()?
+        let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
+        let sh = ui.FakeShell {}
+        update(mut a, .Menu { x: 600.0, y: 300.0, row: .None })
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Key { key: .Escape }, draw) { mut a, move msg, move cmds =>
+            update(mut a, move msg)
+            move cmds
+        }
+        assert a.menu is .None
+    }
+}

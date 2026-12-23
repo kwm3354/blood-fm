@@ -1,0 +1,227 @@
+/// Starting the program and opening files in their default programs.
+namespace fm.app
+
+/// `setsid -f` returns at once, so a slow program never freezes the window.
+priv fn launch(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("setsid")
+    cmd.args = ["-f", "xdg-open", path.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Host 0 is the clipboard's file list in our copy of `ui` (`pkg/ui/linux/x11_linux.c`).
+priv fn put_files(list: str) -> bool needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(list)
+    ui.WindowHost.clipboard_write(0, bytes.view_of()) == 1
+}
+
+/// The file list another program (or this one) copied, or empty text.
+priv fn get_files() -> str needs { ui.WindowHost } {
+    let none: Vec<u8> = []
+    let n = ui.WindowHost.clipboard_read(0, mut none.items.slice_mut(0, 0))
+    if n == 0 { return "" }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if ui.WindowHost.clipboard_read(0, mut out.items.slice_mut(0, n)) != n { return "" }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Moves files to the desktop's trash, where they can be restored.
+priv fn trash(paths: Vec<str>) -> bool needs { std.sys.Process } {
+    let ok = true
+    let at: u64 = 0
+    // A command line has a length limit, so long lists go in parts.
+    while at < paths.len() {
+        let cmd = std.sys.command("gio")
+        cmd.args = ["trash", "--"]
+        for i in at..std.num.min(at + 200, paths.len()) { cmd.args.push(paths[i].clone()) }
+        ok = ok && (try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false })
+        at += 200
+    }
+    ok
+}
+
+/// Starts this program again as `--job DIR`, detached: closing the window doesn't stop a copy.
+priv fn start_job(spec: fm.JobSpec, serial: u64) -> Option<Running> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let dir = std.path.join(base, "blood-fm-${std.sys.Process.pid()}-$serial")
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.write_text(std.path.join(dir, "job"), "${file_uri(spec.into)}\n${file_list_text(spec.paths, spec.moving)}")?
+        let cmd = std.sys.command("setsid")
+        cmd.args = ["-f", std.sys.Process.self_path()?, "--job", dir.clone()]
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        if std.sys.Process.run_status(cmd)?.status != std.sys.Exit.Code(0) { return .None }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(Running { dir: move dir, into: spec.into.clone(), moving: spec.moving })
+}
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// The other half of `start_job`: does the copying and leaves.
+priv fn work(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "job")) ?? ""
+    let files = parse_file_list(text)
+    // The first address is the folder to paste into.
+    if files.paths.len() < 2 { return 1 }
+    let spec = fm.JobSpec { paths: [], into: files.paths[0].clone(), moving: files.cutting }
+    for i in 1..files.paths.len() { spec.paths.push(files.paths[i].clone()) }
+    let job = fm.Job { dir: dir.clone() }
+    job.seen.pid = std.sys.Process.pid().to_u64()
+    fm.run_job(spec, mut job)
+    0
+}
+
+/// Keeps copied files on the clipboard after the window has closed.
+priv fn hold(path: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    let list = std.sys.Fs.read_text(path) ?? ""
+    let _ = try std.sys.Fs.remove(path)
+    if list.is_empty() { return 1 }
+    let bytes = std.bytes.of_str(list)
+    let _ = ui.WindowHost.clipboard_hold(bytes.view_of())
+    0
+}
+
+/// Starts this program again with other arguments, detached from the window.
+priv fn again(move args: Vec<str>) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("setsid")
+        cmd.args = ["-f", "nice", "-n", "10", std.sys.Process.self_path()?]
+        for x in args { cmd.args.push(x.clone()) }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// How many pictures are made at once.
+const THUMB_WORKERS: u64 = 4
+
+/// Starts the picture makers that aren't running. They leave on their own when idle.
+priv fn call_workers(dir: str, mut called: Vec<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    for i in 0..THUMB_WORKERS {
+        let pid = std.num.parse_u64(std.sys.Fs.read_text(std.path.join(dir, "worker-$i")) ?? "") ?? 0
+        if pid != 0 && is_alive(pid) { continue }
+        // Give a started one two seconds to report before starting another.
+        if called[i] != 0 && now - called[i] < 2_000_000_000 { continue }
+        called[i] = now
+        let _ = again(["--thumbs", dir.clone(), "$i", "${std.sys.Process.pid()}"])
+    }
+}
+
+/// `X Y`, then the URIs of what another program dropped here.
+priv fn take_drop() -> Incoming needs { ui.WindowHost } {
+    let none: Vec<u8> = []
+    let n = ui.WindowHost.drop_read(mut none.items.slice_mut(0, 0))
+    if n == 0 { return Incoming { paths: [], x: 0.0, y: 0.0 } }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let _ = ui.WindowHost.drop_read(mut out.items.slice_mut(0, n))
+    let text = std.text.from_utf8_lossy(out)
+    let at = text.lines()[0].split(" ")
+    let x = std.num.parse_u64(at[0]) ?? 0
+    let y = if at.len() > 1 { std.num.parse_u64(at[1]) ?? 0 } else { 0 }
+    Incoming { paths: parse_file_list(text).paths.clone(), x: x.to_f32(), y: y.to_f32() }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--job" { return work(args[1]) }
+    if args.len() == 4 && args[0] == "--thumbs" { return thumb_work(args[1], args[2], std.num.parse_u64(args[3]) ?? 0) }
+    if args.len() == 2 && args[0] == "--hold" { return provide { ui.WindowHost } { hold(args[1]) } }
+    let start = if args.len() > 0 { args[0].clone() } else { std.sys.Env.var("HOME") ?? "/" }
+    let a = App.new(std.sys.Fs.resolve(start) ?? start.clone())
+    a.home = std.sys.Env.var("HOME") ?? "/"
+    a.places = load_places(a.home)
+    a.area = area_of(ui.Size { w: 1080.0, h: 700.0 })
+    let settings = std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(a.home, ".config"), "blood-fm")
+    a.grid = (std.sys.Fs.read_text(std.path.join(settings, "view")) ?? "").trim() == "tiles"
+    a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    a.load()
+    let serial: u64 = 0
+    let ticking = false
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let thumbs = std.path.join(runtime, "blood-fm-${std.sys.Process.pid()}-thumbs")
+    let _ = try std.sys.Fs.create_dir_mode(thumbs, 448)
+    let called: Vec<u64> = Vec.filled(THUMB_WORKERS, 0)
+    let want = ""
+    provide { ui.WindowHost } {
+        let code = ui.app.run("Файлы", 1080.0, 700.0, move a, draw) { mut a, move msg, mut cmds =>
+            if msg is .Paste && a.shared {
+                let files = parse_file_list(get_files())
+                a.cutting = files.cutting
+                a.clip = files.paths.clone()
+            }
+            // The window may have been resized since the last message.
+            let size = ui.WindowHost.main_size()
+            if size != 0 { a.area = area_of(ui.Size { w: (size >> 32).to_f32(), h: (size & 0xffffffff).to_f32() }) }
+            if msg is .Dropped { a.incoming = .Some(take_drop()) }
+            if msg is .Tick {
+                ticking = false
+                for i in 0..a.jobs.len() {
+                    if a.jobs[i].seen.pid == 0 || !is_alive(a.jobs[i].seen.pid) { a.jobs[i].silent += 1 }
+                }
+            }
+            update(mut a, move msg)
+            if a.start is .Some(spec) {
+                serial += 1
+                if start_job(spec, serial) is .Some(job) { a.jobs.push(move job) } else { a.status = "Не удалось начать копирование" }
+                a.start = .None
+            }
+            if a.carry_out {
+                a.carry_out = false
+                let list = std.bytes.of_str(file_list_text(a.picked_paths(), false))
+                let _ = ui.WindowHost.drag_files(ui.WindowHost.main_host(), list.view_of())
+            }
+            if a.grid_changed {
+                a.grid_changed = false
+                let _ = try std.sys.Fs.make_dir_all(settings)
+                let _ = try std.sys.write_text(std.path.join(settings, "view"), if a.grid { "tiles" } else { "list" })
+            }
+            let drawing = take_thumbs(mut a, thumbs)
+            let now_want = a.wanted()
+            if now_want != want {
+                want = move now_want
+                let _ = try std.sys.write_text(std.path.join(thumbs, "want"), want)
+                drop_thumbs(mut a)
+            }
+            if !want.is_empty() { call_workers(thumbs, mut called) }
+            if (drawing || !want.is_empty() || !a.jobs.is_empty()) && !ticking {
+                ticking = true
+                cmds.after(std.time.Duration { ns: if want.is_empty() { 100_000_000 } else { 40_000_000 } }, .Tick)
+            }
+            if a.clip_out is .Some(list) {
+                a.shared = put_files(list)
+                a.clip_out = .None
+            }
+            if a.focus_prompt {
+                a.focus_prompt = false
+                cmds.focus(prompt_field())
+            }
+            if !a.trash.is_empty() {
+                let ok = trash(a.trash)
+                a.trash = []
+                a.load()
+                a.status = if ok { "Перемещено в корзину" } else { "Не удалось переместить в корзину" }
+            }
+            if a.launch is .Some(path) {
+                if !launch(path) { a.status = "Не удалось открыть: $path" }
+                a.launch = .None
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(thumbs)
+        // What the window kept on the clipboard goes to a small process of its own.
+        let left = get_files()
+        if !left.is_empty() {
+            let path = std.path.join(runtime, "blood-fm-${std.sys.Process.pid()}-clip")
+            let saved = try std.sys.write_text(path, left)
+            if saved is .Ok(_) { let _ = again(["--hold", path.clone()]) }
+        }
+        code
+    }
+}

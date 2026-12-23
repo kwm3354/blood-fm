@@ -1,0 +1,205 @@
+namespace fm.app
+
+priv fn opened() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/docs")?
+    std.sys.write_text("/home/a.txt", "one")?
+    std.sys.write_text("/home/b.txt", "two")?
+    let a = App.new("/home")
+    a.load()
+    move a
+}
+
+test "opening a folder, then back" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        assert a.rows.len() == 3
+        update(mut a, .Open(0))
+        assert a.hist.current == "/home/docs" && a.rows.is_empty()
+        update(mut a, .Back)
+        assert a.hist.current == "/home" && a.rows.len() == 3
+    }
+}
+
+test "opening a file asks to launch it and stays put" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .Open(1))
+        assert a.hist.current == "/home"
+        assert (a.launch ?? "") == "/home/a.txt"
+    }
+}
+
+test "copy in one folder and paste in another" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let a = opened()?
+        update(mut a, .Select(1))
+        update(mut a, .Copy)
+        update(mut a, .Open(0))
+        update(mut a, .Paste)
+        finish(mut a)?
+        assert std.sys.Fs.read_text("/home/docs/a.txt")? == "one"
+        assert std.sys.Fs.read_text("/home/a.txt")? == "one"
+        assert a.rows.len() == 1
+    }
+}
+
+test "cut and paste moves the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let a = opened()?
+        update(mut a, .Select(1))
+        update(mut a, .Cut)
+        update(mut a, .Open(0))
+        update(mut a, .Paste)
+        finish(mut a)?
+        assert std.sys.Fs.read_text("/home/docs/a.txt")? == "one"
+        assert !std.sys.Fs.exists("/home/a.txt")?
+        assert a.clip.is_empty()
+    }
+}
+
+/// Runs the paste the window asked for, as the other process would.
+priv fn finish(mut a: App) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(spec) = std.mem.replace(mut a.start, .None) else { return }
+    std.sys.Fs.make_dir_all("/run")?
+    let job = fm.Job { dir: "/run" }
+    job.seen.pid = 7
+    fm.run_job(spec, mut job)
+    a.jobs = [Running { dir: "/run", into: spec.into.clone(), moving: spec.moving }]
+    update(mut a, .Tick)
+}
+
+test "Ctrl adds rows, Shift takes a range, and copying takes them all" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let a = opened()?
+        update(mut a, .Select(1))
+        update(mut a, .Toggle(2))
+        assert a.picked == 2 && a.selected_path() is .None
+        update(mut a, .Copy)
+        assert a.clip.len() == 2
+        update(mut a, .Open(0))
+        update(mut a, .Paste)
+        finish(mut a)?
+        assert std.sys.Fs.exists("/home/docs/a.txt")? && std.sys.Fs.exists("/home/docs/b.txt")?
+        assert a.rows.len() == 2 && a.jobs.is_empty() && !std.sys.Fs.exists("/run")?
+        update(mut a, .Back)
+        update(mut a, .Select(2))
+        update(mut a, .Extend(0))
+        assert a.picked == 3
+        update(mut a, .Extend(1))
+        assert a.picked == 2 && !a.marks[0]
+        update(mut a, .Toggle(1))
+        assert a.picked == 1 && (a.selected_path() ?? "") == "/home/b.txt"
+        update(mut a, .SelectAll)
+        assert a.picked == 3
+        update(mut a, .SelectNone)
+        assert a.picked == 0
+    }
+}
+
+test "a right click on a chosen file keeps the others, on another file doesn't" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .Select(1))
+        update(mut a, .Extend(2))
+        update(mut a, .Menu { x: 5.0, y: 5.0, row: .Some(1) })
+        assert a.picked == 2 && a.menu is .Some(m) && m.many
+        update(mut a, .Menu { x: 5.0, y: 5.0, row: .Some(0) })
+        assert a.picked == 1 && a.marks[0]
+    }
+}
+
+test "a reload keeps the chosen files even when rows shift" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .Select(2))
+        std.sys.write_text("/home/aa.txt", "new")?
+        a.reload()
+        assert a.rows.len() == 4 && (a.selected_path() ?? "") == "/home/b.txt"
+    }
+}
+
+test "a copy whose process died is reported, not waited for forever" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        std.sys.Fs.make_dir_all("/run")?
+        let seen = fm.Progress { pid: 7, done: 1, total: 9 }
+        std.sys.write_text("/run/progress", seen.text())?
+        a.jobs = [Running { dir: "/run", into: "/home", moving: false }]
+        update(mut a, .Tick)
+        assert a.jobs.len() == 1 && a.jobs[0].seen.done == 1
+        a.jobs[0].silent = 4
+        update(mut a, .Tick)
+        assert a.jobs.is_empty() && a.status.contains("прервалось")
+    }
+}
+
+test "a missing folder shows an error instead of crashing" {
+    provide { std.sys.MemFs } {
+        let a = App.new("/nope")
+        a.load()
+        assert a.rows.is_empty() && !a.status.is_empty()
+    }
+}
+
+test "arrows keep the selection on screen" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        for _ in 0..9 { update(mut a, .Step { by: 1, view: Area { w: 856.0, h: ROW_H * 2.0 }, extend: false }) }
+        assert (a.selected ?? 99) == 2
+        assert a.scroll == ROW_H
+    }
+}
+
+test "sizes read well" {
+    assert human_size(0) == "0 Б"
+    assert human_size(1536) == "1.5 КБ"
+    assert human_size(5368709120) == "5.0 ГБ"
+}
+
+test "a new folder appears selected, and a taken name is refused" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .NewFolder)
+        update(mut a, .Name("Отпуск"))
+        update(mut a, .SubmitName)
+        assert a.prompt is .None
+        assert std.sys.Fs.exists("/home/Отпуск")?
+        assert (a.selected_path() ?? "") == "/home/Отпуск"
+        update(mut a, .NewFolder)
+        update(mut a, .Name("docs"))
+        update(mut a, .SubmitName)
+        assert a.prompt is .Some(p) && !p.error.is_empty()
+    }
+}
+
+test "renaming never replaces another file" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .Select(1))
+        update(mut a, .Rename)
+        update(mut a, .Name("b.txt"))
+        update(mut a, .SubmitName)
+        assert a.prompt is .Some(_)
+        assert std.sys.Fs.read_text("/home/b.txt")? == "two"
+        update(mut a, .Name("c.txt"))
+        update(mut a, .SubmitName)
+        assert std.sys.Fs.read_text("/home/c.txt")? == "one"
+        assert !std.sys.Fs.exists("/home/a.txt")?
+    }
+}
+
+test "names that would leave the folder are refused" {
+    assert !name_problem("../x").is_empty()
+    assert !name_problem("..").is_empty() && !name_problem("").is_empty()
+    assert name_problem("Мои файлы").is_empty()
+}
+
+test "a right click selects the file and any choice closes the menu" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        update(mut a, .Menu { x: 5.0, y: 5.0, row: .Some(1) })
+        assert a.menu is .Some(m) && m.on_file
+        update(mut a, .Copy)
+        assert a.menu is .None && a.clip.len() == 1
+    }
+}

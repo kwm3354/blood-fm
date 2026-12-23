@@ -1,0 +1,554 @@
+/// Drawing the window. Reads the state, never changes it.
+namespace fm.app
+
+const BAR_H: f32 = 56.0
+const HEAD_H: f32 = 32.0
+const FOOT_H: f32 = 30.0
+const SIDE_W: f32 = 208.0
+const SIZE_W: f32 = 84.0
+const DATE_W: f32 = 150.0
+/// The picture or icon at the start of a list row.
+const PIC_W: f32 = 34.0
+const PIC_H: f32 = 26.0
+
+/// The window's colors.
+@derive(Copy)
+priv struct Ink { bg: ui.Color, side: ui.Color, line: ui.Color, text: ui.Color, muted: ui.Color, accent: ui.Color, folder: ui.Color }
+
+priv fn ink() -> Ink {
+    Ink {
+        bg: ui.Color.from_rgb(0x1c1e22, 1.0), side: ui.Color.from_rgb(0x16181b, 1.0), line: ui.Color.from_rgb(0x2b2e34, 1.0)
+        text: ui.Color.from_rgb(0xe6e8eb, 1.0), muted: ui.Color.from_rgb(0x8b919b, 1.0)
+        accent: ui.Color.from_rgb(0x4c8dff, 1.0), folder: ui.Color.from_rgb(0xe3ae55, 1.0)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FileType { Picture, Video, Audio, Archive, Document, Code, Plain }
+
+pub fn file_type(name: str) -> FileType {
+    let ext = " ${std.text.lower(std.path.extension(name) ?? "")} "
+    if " jpg jpeg png gif webp svg bmp heic ".contains(ext) { return .Picture }
+    if " mp4 mkv avi mov webm ".contains(ext) { return .Video }
+    if " mp3 flac ogg wav m4a opus ".contains(ext) { return .Audio }
+    if " zip gz xz zst 7z rar tar deb bz2 ".contains(ext) { return .Archive }
+    if " pdf doc docx xls xlsx odt ods ppt pptx csv ".contains(ext) { return .Document }
+    if " blood rs go py js ts vue c h html css json yaml yml toml sh ".contains(ext) { return .Code }
+    .Plain
+}
+
+priv fn type_color(t: FileType) -> ui.Color {
+    let rgb: u32 = match t {
+        .Picture => 0x4fc08d, .Video => 0xb07cf0, .Audio => 0xf0719b, .Archive => 0xc9975b
+        .Document => 0xf0705a, .Code => 0x56b6e8, .Plain => 0x8b919b
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// The height left for rows in a window `h` tall.
+pub fn rows_height(h: f32) -> f32 {
+    let left = h - BAR_H - HEAD_H - FOOT_H
+    if left < ROW_H { ROW_H } else { left }
+}
+
+priv fn area_of(vp: ui.Size) -> Area { Area { w: std.num.max(vp.w - SIDE_W - LIST_PAD * 2.0, 1.0), h: rows_height(vp.h) } }
+
+priv fn text_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color), pad: ui.Insets.zero() }
+}
+
+/// `u` is 1 in a list and bigger on a tile.
+priv fn folder_icon(u: f32, mut v: ui.View<Msg>) {
+    let c = ink().folder
+    let tab = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(ink().bg, c, 0.75)), radius: 1.5 * u })
+    let body = v.style(ui.Style { bg: .Some(c), radius: 2.5 * u })
+    v.col("icon", ui.Box { w: .Fixed(18.0 * u), h: .Fixed(15.0 * u) }) { mut v =>
+        v.rect("tab", ui.Box { w: .Fixed(8.0 * u), h: .Fixed(3.0 * u), style: tab })
+        v.rect("body", ui.Box { w: .Fixed(18.0 * u), h: .Fixed(12.0 * u), style: body })
+    }
+}
+
+priv fn file_icon(c: ui.Color, u: f32, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(ink().bg, c, 0.22)), border: .Some(c), border_w: 1.0, radius: 3.0 * u, pad: ui.Insets.xy(3.0 * u, 5.0 * u) })
+    let line = v.style(ui.Style { bg: .Some(c), radius: 0.5 * u })
+    v.row("icon", ui.Box { w: .Fixed(18.0 * u), h: .Fixed(18.0 * u), justify: .Center }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(14.0 * u), h: .Fixed(18.0 * u), gap: 2.0 * u, style: page }) { mut v =>
+            v.rect("l1", ui.Box { w: .Fixed(8.0 * u), h: .Fixed(1.5 * u), style: line })
+            v.rect("l2", ui.Box { w: .Fixed(8.0 * u), h: .Fixed(1.5 * u), style: line })
+            v.rect("l3", ui.Box { w: .Fixed(5.0 * u), h: .Fixed(1.5 * u), style: line })
+        }
+    }
+}
+
+priv fn sidebar(a: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let side = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.xy(10.0, 14.0) })
+    let title = v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0), ..text_style(11.0, ui.FACE_SEMIBOLD, k.muted) })
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 2.0, style: side }) { mut v =>
+        v.text("title", "МЕСТА", title)
+        for i in 0..a.places.len() {
+            let here = a.places[i].path == a.hist.current
+            let aimed = a.carry is .Some(c) && c.onto == Onto.Place(i)
+            let base = if aimed { ui.Color.over_srgb(k.side, k.accent, 0.55) } else if here { ui.Color.over_srgb(k.side, k.accent, 0.24) } else { k.side }
+            let item = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 0.0), radius: 7.0, bg: .Some(base)
+                hover_bg: .Some(ui.Color.over_srgb(base, k.text, 0.07))
+            })
+            let name = v.style(text_style(13.0, if here { ui.FACE_SEMIBOLD } else { 0 }, k.text))
+            // A row centers its text vertically; a left-aligned `button_box` pins it to the top.
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, style: item }) { mut v =>
+                v.on_click(.Go(a.places[i].path.clone()))
+                v.text_box("name", a.places[i].name, .Fill, .Hug, name)
+            }
+        }
+    }
+}
+
+/// Four squares for tiles, three lines for a list: what a click switches to.
+priv fn view_switch(grid: bool, lit: ui.Color, mut v: ui.View<Msg>) {
+    let k = ink()
+    let area = area_of(v.vp())
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 7.0, bg: .Some(k.bg), hover_bg: .Some(lit) })
+    let mark = v.style(ui.Style { bg: .Some(k.text), radius: 1.0 })
+    let label = v.style(text_style(13.0, 0, k.text))
+    v.row("switch", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+        v.on_click(.SetGrid { on: !grid, view: area })
+        v.col("mark", ui.Box { w: .Fixed(14.0), h: .Hug, gap: 3.0 }) { mut v =>
+            if grid {
+                for i in 0..3u64 { v.row_ix(i, ui.Box { h: .Fixed(2.0), style: mark }) { mut v => v.spacer("s", .Fixed(1.0), .Fixed(1.0)) } }
+            } else {
+                for i in 0..2u64 {
+                    v.row_ix(i, ui.Box { h: .Fixed(5.5), gap: 3.0 }) { mut v =>
+                        v.rect("a", ui.Box { w: .Fixed(5.5), h: .Fixed(5.5), style: mark })
+                        v.rect("b", ui.Box { w: .Fixed(5.5), h: .Fixed(5.5), style: mark })
+                    }
+                }
+            }
+        }
+        v.text("label", if grid { "Список" } else { "Плитка" }, label)
+    }
+}
+
+priv fn toolbar(a: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 11.0) })
+    let lit = ui.Color.over_srgb(k.bg, k.text, 0.09)
+    let btn = v.style(ui.Style { radius: 7.0, text_align: .Some(.Center), bg: .Some(k.bg), hover_bg: .Some(lit), ..text_style(17.0, 0, k.text) })
+    let step = v.style(ui.Style { radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(lit), pad: ui.Insets.xy(7.0, 6.0), ..text_style(13.0, 0, k.muted) })
+    let last = v.style(ui.Style { radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(lit), pad: ui.Insets.xy(7.0, 6.0), ..text_style(13.0, ui.FACE_SEMIBOLD, k.text) })
+    let sep = v.style(text_style(13.0, 0, k.line))
+    let field = v.style(ui.Style { pad: ui.Insets.xy(11.0, 7.0), radius: 8.0, bg: .Some(k.side), border_w: 1.0, border: .Some(k.line), color: .Some(k.text), font: ui.Font.sized(13.0, 0) })
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 2.0, style: bar }) { mut v =>
+        v.button_box("back", "‹", .Fixed(32.0), .Fixed(32.0), btn, .Back)
+        v.button_box("forward", "›", .Fixed(32.0), .Fixed(32.0), btn, .Forward)
+        v.button_box("up", "↑", .Fixed(32.0), .Fixed(32.0), btn, .Up)
+        let path = crumbs(a.hist.current, a.home, 4)
+        v.row("path", ui.Box { align: .Center, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for i in 0..path.len() {
+                v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                    if i > 0 { v.text("sep", "/", sep) }
+                    v.button_box("go", path[i].name, .Hug, .Hug, if i + 1 == path.len() { last } else { step }, .Go(path[i].path.clone()))
+                }
+            }
+        }
+        view_switch(a.grid, lit, mut v)
+        v.button_box("new", "+", .Fixed(32.0), .Fixed(32.0), btn, .NewFolder)
+        v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+        v.field("filter", "Найти в папке", a.filter, ui.FieldSpec { w: .Fixed(210.0), style: field }) { move s => .Filter(move s) }
+    }
+}
+
+priv fn heading(label: str, key: fm.SortKey, opts: fm.ViewOptions) -> str {
+    if opts.key != key { return label.clone() }
+    if opts.descending { "$label ↓" } else { "$label ↑" }
+}
+
+/// One clickable column title.
+priv fn column(id: str, label: str, key: fm.SortKey, w: ui.Sizing, align: ui.TextAlign, opts: fm.ViewOptions, mut v: ui.View<Msg>) {
+    let k = ink()
+    let ink_now = if opts.key == key { k.text } else { k.muted }
+    let cell = v.style(ui.Style { text_align: .Some(align), hover_color: .Some(k.text), inherit_hover: true, ..text_style(12.0, 0, ink_now) })
+    v.row(id, ui.Box { w, h: .Fill, align: .Center }) { mut v =>
+        v.on_click(.Sort(key))
+        v.text_box("label", heading(label, key, opts), .Fill, .Hug, cell)
+    }
+}
+
+priv fn columns(a: App, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 12.0, style: head }) { mut v =>
+        column("name", "Имя", .Name, .Fill, .Left, a.opts, mut v)
+        column("size", "Размер", .Size, .Fixed(SIZE_W), .Right, a.opts, mut v)
+        column("date", "Изменён", .Modified, .Fixed(DATE_W), .Right, a.opts, mut v)
+    }
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink().line) }) })
+}
+
+/// `24 дек 2026, 00:35`
+pub fn human_date(ns: i64, zone: i64) -> str {
+    let months: [str; 12] = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+    let d = std.time.at_offset(std.time.Timestamp { ns }, zone)
+    let m = std.num.parse_u64(std.time.format_civil(d, "%m")) ?? 1
+    "${std.time.format_civil(d, "%e").trim()} ${months[m - 1]} ${std.time.format_civil(d, "%Y, %H:%M")}"
+}
+
+/// A mouse wheel notch arrives as 24 points; make it three rows. Touchpads stay exact.
+priv fn wheel_step(dy: f32, precise: bool) -> f32 { if precise { dy } else { dy * ROW_H * 3.0 / 24.0 } }
+
+/// The mouse over a row, a tile, or (`row` is none) empty space. Call it right after that node.
+priv fn mouse(row: Option<u64>, held: bool, area: Area, mut v: ui.View<Msg>) {
+    v.on_input { move ev =>
+        let x = ev.rect.x + ev.x
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { button, .. } if button == ui.Button.Right => .Send(.Menu { x, y, row })
+            .Down { button, clicks } if button == ui.Button.Left => {
+                if clicks >= 2 && !ev.mods.shift && !ev.mods.cmd && row is .Some(r) { .Send(.Open(r)) }
+                else { .Send(.Press { x, y, row, extend: ev.mods.shift, toggle: ev.mods.cmd, view: area }) }
+            }
+            .Move if held => .Send(.Drag { x, y })
+            .Up { button } if button == ui.Button.Left => .Send(.Release { x, y, copy: ev.mods.cmd })
+            .Cancel if held => .Send(.DragStop)
+            // Only the topmost handler under the pointer gets the wheel, so rows scroll too.
+            .Wheel { dy, precise, .. } => .Send(.Scroll { dy: wheel_step(dy, precise), view: area })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn row_base(a: App, r: u64) -> ui.Color {
+    let k = ink()
+    if a.carry is .Some(c) && c.onto == Onto.Row(r) { return ui.Color.over_srgb(k.bg, k.accent, 0.6) }
+    if a.marks[r] { ui.Color.over_srgb(k.bg, k.accent, 0.32) } else { k.bg }
+}
+
+/// Shows the file's picture within `w` by `h`. Returns false when there is none, or none yet.
+priv fn preview(a: App, e: fm.Entry, w: f32, h: f32, mut v: ui.View<Msg>) -> bool {
+    if !has_preview(e.name) { return false }
+    let .Some(t) = a.thumbs.lookup(thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, a.grid)) else { return false }
+    if t.state != ThumbState.Ready { return false }
+    // Never bigger than the picture itself: small icons stay sharp.
+    let fit = std.num.min(1.0, std.num.min(w / t.w, h / t.h))
+    v.image("image", ui.Size { w: t.w * fit, h: t.h * fit }, t.image)
+    true
+}
+
+/// One file as a tile: its preview if there is one yet, otherwise an icon.
+priv fn tile(a: App, r: u64, l: Lay, area: Area, mut v: ui.View<Msg>) {
+    let k = ink()
+    let e: view fm.Entry = a.entries[a.rows[r]]
+    let base = row_base(a, r)
+    let box = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 6.0), radius: 8.0, bg: .Some(base)
+        hover_bg: .Some(ui.Color.over_srgb(base, k.text, 0.05))
+    })
+    let name = v.style(ui.Style { text_align: .Some(.Center), ..text_style(12.0, 0, k.text) })
+    let (top, bottom) = two_lines(e.name, 16)
+    v.col_ix(r, ui.Box { w: .Fixed(l.cell_w), h: .Fixed(TILE_H), align: .Center, gap: 2.0, style: box }) { mut v =>
+        v.row("pic", ui.Box { w: .Fixed(TILE_W - 12.0), h: .Fixed(92.0), align: .Center, justify: .Center }) { mut v =>
+            if !preview(a, e, TILE_W - 16.0, 88.0, mut v) {
+                if e.kind == std.sys.FileKind.Dir { folder_icon(3.6, mut v) } else { file_icon(type_color(file_type(e.name)), 3.2, mut v) }
+            }
+        }
+        v.text_box("top", top, .Fixed(l.cell_w - 8.0), .Hug, name)
+        if !bottom.is_empty() { v.text_box("bottom", bottom, .Fixed(l.cell_w - 8.0), .Hug, name) }
+    }
+    mouse(.Some(r), a.press is .Some(_), area, mut v)
+}
+
+priv fn file_row(a: App, r: u64, area: Area, mut v: ui.View<Msg>) {
+    let k = ink()
+    let e: view fm.Entry = a.entries[a.rows[r]]
+    let is_dir = e.kind == std.sys.FileKind.Dir
+    let base = row_base(a, r)
+    let row = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0), radius: 6.0, bg: .Some(base)
+        hover_bg: .Some(ui.Color.over_srgb(base, k.text, 0.05))
+    })
+    let name = v.style(text_style(13.5, 0, k.text))
+    let dim = v.style(ui.Style { text_align: .Some(.Right), ..text_style(12.0, 0, k.muted) })
+    v.row_ix(r, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 12.0, style: row }) { mut v =>
+        v.row("pic", ui.Box { w: .Fixed(PIC_W), h: .Fixed(PIC_H), align: .Center, justify: .Center }) { mut v =>
+            if is_dir { folder_icon(1.0, mut v) }
+            else if !preview(a, e, PIC_W, PIC_H, mut v) { file_icon(type_color(file_type(e.name)), 1.0, mut v) }
+        }
+        v.text_box("name", e.name, .Fill, .Hug, name)
+        v.text_box("size", if is_dir { "—" } else { human_size(e.size) }, .Fixed(SIZE_W), .Hug, dim)
+        v.text_box("date", human_date(e.modified_ns, a.zone), .Fixed(DATE_W), .Hug, dim)
+    }
+    mouse(.Some(r), a.press is .Some(_), area, mut v)
+}
+
+/// Declares only the rows on screen, however many the folder has.
+priv fn file_list(a: App, mut v: ui.View<Msg>) {
+    let area = area_of(v.vp())
+    let n = a.rows.len()
+    let l = lay(a.grid, area)
+    let lines = l.lines(n)
+    let first = std.num.min((a.scroll / l.line_h).to_u64(), lines)
+    let last = std.num.min(first + (area.h / l.line_h).to_u64() + 2, lines)
+    let at = ui.ListAt { first, end: last, anchor: first, top: first.to_f32() * l.line_h - a.scroll, sticky: .None, count: lines }
+    let inset = v.style(ui.Style { pad: ui.Insets.xy(LIST_PAD, 0.0) })
+    v.col("body", ui.Box { h: .Fixed(area.h), style: inset }) { mut v =>
+        if n == 0 {
+            let note = v.style(ui.Style { text_align: .Some(.Center), ..text_style(14.0, 0, ink().muted) })
+            v.spacer("gap", .Fill, .Fixed(area.h * 0.4))
+            v.text_box("empty", if a.filter.is_empty() { "Здесь пусто" } else { "Ничего не найдено" }, .Fill, .Hug, note)
+        } else if a.grid {
+            v.list("tiles", ui.Box { h: .Fixed(area.h) }, at) { mut v =>
+                for line in first..last {
+                    v.row_ix(line, ui.Box { h: .Fixed(l.line_h) }) { mut v =>
+                        for r in line * l.cols..std.num.min((line + 1) * l.cols, n) { tile(a, r, l, area, mut v) }
+                    }
+                }
+            }
+        } else {
+            v.list("rows", ui.Box { h: .Fixed(area.h) }, at) { mut v =>
+                for r in first..last { file_row(a, r, area, mut v) }
+            }
+        }
+    }
+    mouse(.None, a.press is .Some(_), area, mut v)
+}
+
+/// The selection rectangle, or a label with what the mouse carries.
+priv fn pointer_layer(a: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let vp = v.vp()
+    if a.band is .Some(b) {
+        let top = BAR_H + HEAD_H
+        let y0 = std.num.max(b.y0 - a.scroll, 0.0)
+        let y1 = std.num.min(b.y1 - a.scroll, a.area.h)
+        let x0 = std.num.max(b.x0, 0.0)
+        let x1 = std.num.min(b.x1, a.area.w)
+        if y1 <= y0 || x1 <= x0 { return }
+        let at = v.style(ui.Style { pad: ui.Insets { left: x0 + SIDE_W + LIST_PAD, top: y0 + top, right: 0.0, bottom: 0.0 } })
+        let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x4c8dff, 0.18)), border_w: 1.0, border: .Some(k.accent), radius: 3.0 })
+        v.col("band", ui.Box { h: .Fill, style: at }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(x1 - x0), h: .Fixed(y1 - y0), style: fill })
+        }
+    }
+    if a.carry is .Some(c) {
+        // Over another program the pointer has left, and so does the label.
+        if c.x < 0.0 || c.y < 0.0 || c.x > vp.w || c.y > vp.h { return }
+        let at = v.style(ui.Style { pad: ui.Insets { left: std.num.min(c.x + 14.0, vp.w - 190.0), top: std.num.min(c.y + 10.0, vp.h - 40.0), right: 0.0, bottom: 0.0 } })
+        let tag = v.style(ui.Style { overlay: true, pad: ui.Insets.xy(10.0, 0.0), radius: 7.0, bg: .Some(k.accent) })
+        let text = v.style(text_style(12.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0)))
+        let label = if a.picked == 1 { two_lines(std.path.file_name(a.selected_path() ?? "") ?? "", 10) } else { ("Выбрано: ${a.picked}", "") }
+        v.col("carry", ui.Box { h: .Fill, style: at }) { mut v =>
+            v.row("tag", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: tag }) { mut v => v.text("label", "${label.0}${label.1}", text) }
+        }
+    }
+}
+
+priv fn shortcuts(a: App, mut v: ui.View<Msg>) {
+    let view = area_of(v.vp())
+    let line = lay(a.grid, view).cols.to_i64()
+    let page = if a.grid { line * 3 } else { 15 }
+    v.key(.Up, ui.Mods {}, .Step { by: -line, view, extend: false })
+    v.key(.Down, ui.Mods {}, .Step { by: line, view, extend: false })
+    v.key(.Up, ui.Mods { shift: true }, .Step { by: -line, view, extend: true })
+    v.key(.Down, ui.Mods { shift: true }, .Step { by: line, view, extend: true })
+    v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAll)
+    v.key(.Escape, ui.Mods {}, .SelectNone)
+    if a.grid {
+        v.key(.Left, ui.Mods {}, .Step { by: -1, view, extend: false })
+        v.key(.Right, ui.Mods {}, .Step { by: 1, view, extend: false })
+        v.key(.Left, ui.Mods { shift: true }, .Step { by: -1, view, extend: true })
+        v.key(.Right, ui.Mods { shift: true }, .Step { by: 1, view, extend: true })
+    }
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .SetGrid { on: false, view })
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .SetGrid { on: true, view })
+    v.key(.F { n: 12 }, ui.Mods {}, .Dropped)
+    v.key(.PageUp, ui.Mods {}, .Step { by: -page, view, extend: false })
+    v.key(.PageDown, ui.Mods {}, .Step { by: page, view, extend: false })
+    v.key(.Enter, ui.Mods {}, .OpenSelected)
+    v.key(.Up, ui.Mods { opt: true }, .Up)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
+    v.key(.F { n: 2 }, ui.Mods {}, .Rename)
+    v.key(.Delete, ui.Mods {}, .Trash)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewFolder)
+    v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .ToggleHidden)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Cut)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+}
+
+const MENU_W: f32 = 236.0
+const ITEM_H: f32 = 32.0
+
+priv fn menu_item(key: str, label: str, hint: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let k = ink()
+    let panel = ui.Color.from_rgb(0x26292f, 1.0)
+    let faint = ui.Color.over_srgb(panel, k.muted, 0.45)
+    let item = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 0.0), radius: 6.0, bg: .Some(panel)
+        hover_bg: .Some(if on { ui.Color.over_srgb(panel, k.accent, 0.45) } else { panel })
+    })
+    let name = v.style(text_style(13.0, 0, if on { k.text } else { faint }))
+    let side = v.style(ui.Style { text_align: .Some(.Right), ..text_style(11.0, 0, if on { k.muted } else { faint }) })
+    v.row(key, ui.Box { h: .Fixed(ITEM_H), align: .Center, style: item }) { mut v =>
+        if on { v.on_click(move msg) }
+        v.text_box("name", label, .Fill, .Hug, name)
+        v.text_box("hint", hint, .Hug, .Hug, side)
+    }
+}
+
+/// The right-click menu, kept inside the window.
+priv fn context_menu(a: App, m: Menu, mut v: ui.View<Msg>) {
+    let items: f32 = if m.many { 3.0 } else if m.on_file { 5.0 } else { 4.0 }
+    let h = items * ITEM_H + 12.0
+    let vp = v.vp()
+    let x = std.num.max(0.0, std.num.min(m.x, vp.w - MENU_W - 6.0))
+    let y = std.num.max(0.0, std.num.min(m.y, vp.h - h - 6.0))
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, 0.0)), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    let panel = v.style(ui.Style {
+        overlay: true, pad: ui.Insets.all(6.0), radius: 10.0, bg: .Some(ui.Color.from_rgb(0x26292f, 1.0))
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(0x3a3e46, 1.0)), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4
+    })
+    v.col("menu", ui.Box { h: .Fill, style: cover }) { mut v =>
+        // Declared inside: an overlay mutes the shortcuts of everything under it.
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), style: panel }) { mut v =>
+            if m.on_file {
+                if !m.many { menu_item("open", "Открыть", "Enter", true, .OpenSelected, mut v) }
+                menu_item("copy", "Копировать", "Ctrl+C", true, .Copy, mut v)
+                menu_item("cut", "Вырезать", "Ctrl+X", true, .Cut, mut v)
+                if !m.many { menu_item("rename", "Переименовать", "F2", true, .Rename, mut v) }
+                menu_item("trash", "В корзину", "Delete", true, .Trash, mut v)
+            } else {
+                menu_item("new", "Новая папка", "Ctrl+Shift+N", true, .NewFolder, mut v)
+                menu_item("paste", "Вставить", "Ctrl+V", true, .Paste, mut v)
+                menu_item("hidden", if a.opts.show_hidden { "Спрятать скрытые" } else { "Показать скрытые" }, "Ctrl+H", true, .ToggleHidden, mut v)
+                menu_item("refresh", "Обновить", "F5", true, .Refresh, mut v)
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { .. } => .Send(.Dismiss)
+            .Wheel { .. } => .Take
+            _ => .Pass
+        }
+    }
+}
+
+/// Where the prompt's text field is, for putting the caret there.
+pub fn prompt_field() -> ui.Id { ui.key("window").child("prompt").child("card").child("name") }
+
+priv fn prompt_button(key: str, label: str, box: ui.StyleId, text: ui.StyleId, move msg: Msg, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fixed(110.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: box }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, text)
+    }
+}
+
+priv fn name_prompt(p: Prompt, mut v: ui.View<Msg>) {
+    let k = ink()
+    let panel = ui.Color.from_rgb(0x26292f, 1.0)
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(panel), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x3a3e46, 1.0)) })
+    let title = v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text))
+    let bad = v.style(text_style(12.0, 0, ui.Color.from_rgb(0xff7b72, 1.0)))
+    let field = v.style(ui.Style { pad: ui.Insets.xy(11.0, 7.0), radius: 8.0, bg: .Some(k.side), border_w: 1.0, border: .Some(k.accent), color: .Some(k.text), font: ui.Font.sized(13.0, 0) })
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(panel), hover_bg: .Some(ui.Color.over_srgb(panel, k.text, 0.08)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(k.accent), hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.12)) })
+    let plain_text = v.style(text_style(13.0, 0, k.text))
+    let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0)))
+    let renaming = p.renaming is .Some(_)
+    v.col("prompt", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .SubmitName)
+        v.col("card", ui.Box { w: .Fixed(380.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if renaming { "Переименовать" } else { "Новая папка" }, title)
+            v.field("name", "Имя", p.text, ui.FieldSpec { style: field }) { move s => .Name(move s) }
+            if !p.error.is_empty() { v.text("error", p.error, bad) }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                prompt_button("cancel", "Отмена", plain, plain_text, .Dismiss, mut v)
+                prompt_button("ok", if renaming { "Готово" } else { "Создать" }, main, main_text, .SubmitName, mut v)
+            }
+        }
+    }
+}
+
+/// What the running jobs are doing, in one line.
+pub fn jobs_text(jobs: Vec<Running>) -> str {
+    let done: u64 = 0
+    let total: u64 = 0
+    let copying = false
+    for job in jobs {
+        done += job.seen.done
+        total += job.seen.total
+        if !job.moving { copying = true }
+    }
+    // A move to another disk reads everything twice, so bytes would confuse; a share doesn't.
+    if !copying && total > 0 { return "Перемещаю и сверяю: ${(jobs_share(jobs) * 100.0).to_u64()}%" }
+    let name = jobs[jobs.len() - 1].seen.name.clone()
+    if !copying { return "Перемещаю…" }
+    if done == 0 { return "Готовлюсь копировать…" }
+    "Копирую: ${human_size(done)} из ${human_size(total)}  ·  $name"
+}
+
+/// How much of the running jobs is done, from 0 to 1.
+pub fn jobs_share(jobs: Vec<Running>) -> f32 {
+    let done: u64 = 0
+    let total: u64 = 0
+    for job in jobs {
+        done += job.seen.done
+        total += job.seen.total
+    }
+    if total == 0 { return 0.0 }
+    std.num.min(1.0, (done.to_f64() / total.to_f64()).to_f32())
+}
+
+const TRACK_W: f32 = 180.0
+
+priv fn footer(a: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let foot = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
+    let dim = v.style(text_style(12.0, 0, k.muted))
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 12.0, style: foot }) { mut v =>
+        if a.jobs.is_empty() {
+            let line = if !a.status.is_empty() { a.status.clone() }
+                else if a.picked > 1 { "Выбрано: ${a.picked}, файлы занимают ${human_size(a.picked_size())}" }
+                else { "Объектов: ${a.rows.len()}" }
+            v.text_box("status", line, .Fill, .Hug, dim)
+        } else {
+            let track = v.style(ui.Style { bg: .Some(k.line), radius: 3.0 })
+            let bar = v.style(ui.Style { bg: .Some(k.accent), radius: 3.0 })
+            let stop = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(ui.Color.over_srgb(k.bg, k.text, 0.09)) })
+            let label = v.style(text_style(12.0, 0, k.text))
+            v.text_box("status", jobs_text(a.jobs), .Fill, .Hug, dim)
+            v.row("track", ui.Box { w: .Fixed(TRACK_W), h: .Fixed(6.0), style: track }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed(TRACK_W * jobs_share(a.jobs)), h: .Fixed(6.0), style: bar })
+            }
+            v.row("stop", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: stop }) { mut v =>
+                v.on_click(.CancelJobs)
+                v.text("label", "Отменить", label)
+            }
+        }
+    }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let k = ink()
+    let root = v.style(ui.Style { bg: .Some(k.bg) })
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            sidebar(a, mut v)
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                toolbar(a, mut v)
+                columns(a, mut v)
+                file_list(a, mut v)
+                footer(a, mut v)
+            }
+        }
+        pointer_layer(a, mut v)
+        // The prompt keeps the keyboard to itself, so Ctrl+C there copies text.
+        if a.prompt is .Some(p) { name_prompt(p, mut v) }
+        else if a.menu is .Some(m) { context_menu(a, m, mut v) }
+        else { shortcuts(a, mut v) }
+    }
+}

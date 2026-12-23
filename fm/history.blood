@@ -1,0 +1,32 @@
+/// Back and forward navigation.
+namespace fm
+
+pub struct History {
+    pub current: str
+    priv back: Vec<str>
+    priv forward: Vec<str>
+}
+
+pub fn History.new(move start: str) -> History { History { current: move start, back: [], forward: [] } }
+
+pub fn History.go(mut h: History, move to: str) {
+    if h.current == to { return }
+    let old = std.mem.replace(mut h.current, move to)
+    h.back.push(move old)
+    h.forward.clear()
+}
+
+/// Returns whether there was anywhere to go.
+pub fn History.go_back(mut h: History) -> bool {
+    let .Ok(to) = try h.back.pop() else { return false }
+    let old = std.mem.replace(mut h.current, move to)
+    h.forward.push(move old)
+    true
+}
+
+pub fn History.go_forward(mut h: History) -> bool {
+    let .Ok(to) = try h.forward.pop() else { return false }
+    let old = std.mem.replace(mut h.current, move to)
+    h.back.push(move old)
+    true
+}

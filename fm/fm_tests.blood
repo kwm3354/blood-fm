@@ -1,0 +1,186 @@
+namespace fm
+
+priv fn names(entries: Vec<Entry>, order: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for i in order { out.push(entries[i].name.clone()) }
+    std.text.join(out, ",")
+}
+
+priv fn seed() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d/zoo")?
+    std.sys.write_text("/d/b.txt", "12345")?
+    std.sys.write_text("/d/A.txt", "1")?
+    std.sys.write_text("/d/.secret", "123")?
+}
+
+test "folders first, then names ignoring case, hidden files out" {
+    provide { std.sys.MemFs } {
+        seed()?
+        let e = read_dir("/d")?
+        assert names(e, visible(e, "", ViewOptions {})) == "zoo,A.txt,b.txt"
+        assert names(e, visible(e, "", ViewOptions { show_hidden: true })) == "zoo,.secret,A.txt,b.txt"
+    }
+}
+
+test "size descending keeps folders on top" {
+    provide { std.sys.MemFs } {
+        seed()?
+        let e = read_dir("/d")?
+        assert names(e, visible(e, "", ViewOptions { key: .Size, descending: true })) == "zoo,b.txt,A.txt"
+    }
+}
+
+test "filter ignores case, including Cyrillic" {
+    provide { std.sys.MemFs } {
+        seed()?
+        std.sys.write_text("/d/Отчёт.pdf", "x")?
+        let e = read_dir("/d")?
+        assert names(e, visible(e, "отч", ViewOptions {})) == "Отчёт.pdf"
+        assert names(e, visible(e, "TXT", ViewOptions {})) == "A.txt,b.txt"
+    }
+}
+
+test "history goes back and forward, and a new visit drops forward" {
+    let h = History.new("/")
+    assert !h.go_back()
+    h.go("/a")
+    h.go("/b")
+    assert h.go_back() && h.current == "/a"
+    assert h.go_forward() && h.current == "/b"
+    assert h.go_back()
+    h.go("/c")
+    assert !h.go_forward()
+    assert h.current == "/c"
+}
+
+test "numbered names keep the extension" {
+    assert numbered_name("photo.jpg", 2) == "photo (2).jpg"
+    assert numbered_name("README", 3) == "README (3)"
+    assert numbered_name(".bashrc", 2) == ".bashrc (2)"
+}
+
+test "pasting into the same folder keeps both files intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let j = Job {}
+        seed()?
+        assert copy_into("/d/b.txt", "/d", .KeepBoth, mut j)? == Outcome.Done
+        assert std.sys.Fs.read_text("/d/b.txt")? == "12345"
+        assert std.sys.Fs.read_text("/d/b (2).txt")? == "12345"
+    }
+}
+
+test "skip leaves the existing file untouched" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let j = Job {}
+        seed()?
+        std.sys.write_text("/d/zoo/b.txt", "mine")?
+        assert copy_into("/d/b.txt", "/d/zoo", .Skip, mut j)? == Outcome.Skipped
+        assert move_into("/d/b.txt", "/d/zoo", .Skip, mut j)? == Outcome.Skipped
+        assert std.sys.Fs.read_text("/d/zoo/b.txt")? == "mine"
+        assert std.sys.Fs.read_text("/d/b.txt")? == "12345"
+    }
+}
+
+test "a folder copies with everything inside" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let j = Job {}
+        seed()?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/d/zoo/cat.txt", "meow")?
+        assert copy_into("/d", "/out", .KeepBoth, mut j)? == Outcome.Done
+        assert std.sys.Fs.read_text("/out/d/zoo/cat.txt")? == "meow"
+    }
+}
+
+test "a folder can't go into itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let j = Job {}
+        seed()?
+        let copy_refused = try {
+            let _ = copy_into("/d", "/d/zoo", .KeepBoth, mut j)?
+            false
+        } catch { IntoItself { .. } => true, _ => ? }
+        assert copy_refused
+        let move_refused = try {
+            let _ = move_into("/d", "/d/zoo", .KeepBoth, mut j)?
+            false
+        } catch { IntoItself { .. } => true, _ => ? }
+        assert move_refused
+        assert std.sys.Fs.exists("/d/b.txt")?
+    }
+}
+
+test "numbers in names sort as numbers" {
+    assert natural_cmp("file_4.log", "file_39.log") is .Less
+    assert natural_cmp("gogol (10)", "gogol (2)") is .Greater
+    assert natural_cmp("a007", "a7") is .Equal
+    assert natural_cmp("a", "a1") is .Less
+    assert natural_cmp("99999999999999999999998", "99999999999999999999999") is .Less
+}
+
+test "a job copies several things and reports what it did" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/src/dir/deep")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.make_dir_all("/job")?
+        std.sys.write_text("/src/a.txt", "12345")?
+        std.sys.write_text("/src/dir/deep/b.txt", "123")?
+        let j = Job { dir: "/job" }
+        run_job(JobSpec { paths: ["/src/a.txt", "/src/missing", "/src/dir"], into: "/out", moving: false }, mut j)
+        let .Some(p) = parse_progress(std.sys.Fs.read_text("/job/progress")?) else { assert false; return }
+        assert p.phase == Phase.Failed && p.items == 2 && p.done == 8 && p.total == 8
+        assert p.trouble.contains("missing")
+        assert std.sys.Fs.read_text("/out/dir/deep/b.txt")? == "123"
+    }
+}
+
+test "a canceled job stops and leaves no half file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.make_dir_all("/job")?
+        std.sys.write_text("/a.txt", "12345")?
+        std.sys.write_text("/job/cancel", "")?
+        let j = Job { dir: "/job" }
+        run_job(JobSpec { paths: ["/a.txt"], into: "/out", moving: false }, mut j)
+        assert j.seen.phase == Phase.Canceled
+        assert !std.sys.Fs.exists("/out/a.txt")?
+        assert std.sys.Fs.read_text("/a.txt")? == "12345"
+    }
+}
+
+test "moving to another disk copies, checks, then removes the original" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/src/deep")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/src/a.txt", "12345")?
+        std.sys.write_text("/src/deep/b.txt", "678")?
+        let j = Job {}
+        move_by_copy("/src", "/out/src", mut j)?
+        assert !std.sys.Fs.exists("/src")?
+        assert std.sys.Fs.read_text("/out/src/a.txt")? == "12345"
+        assert std.sys.Fs.read_text("/out/src/deep/b.txt")? == "678"
+        assert j.seen.done == 16
+    }
+}
+
+test "an original whose copy differs is never removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/src/a.txt", "12345")?
+        std.sys.write_text("/out/a.txt", "12x45")?
+        let j = Job {}
+        let refused = false
+        try { check_tree("/src", "/out", mut j)? } catch {
+            NotSame { .. } => refused = true
+            _ => ?
+        }
+        assert refused
+        // A file that appeared after the copy has no twin, so nothing above it goes.
+        std.sys.write_text("/out/a.txt", "12345")?
+        std.sys.write_text("/src/new.txt", "late")?
+        let kept = false
+        try { drop_original("/src", "/out")? } catch { NotSame { .. } => kept = true, _ => ? }
+        assert kept && std.sys.Fs.read_text("/src/new.txt")? == "late"
+    }
+}

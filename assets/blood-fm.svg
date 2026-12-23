@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b3152a"/><stop offset="1" stop-color="#7d0c1d"/></linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff4d5e"/><stop offset="1" stop-color="#d31c36"/></linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ffdfe2"/></linearGradient>
+  </defs>
+  <!-- folder back with its tab -->
+  <path d="M20 64a20 20 0 0 1 20-20h52a20 20 0 0 1 14.500 6.200L120 64h96a20 20 0 0 1 20 20v112a20 20 0 0 1-20 20H40a20 20 0 0 1-20-20z" fill="url(#back)"/>
+  <!-- a sheet of paper looking out -->
+  <rect x="42" y="78" width="172" height="80" rx="10" fill="#f4f5f7"/>
+  <!-- folder front -->
+  <path d="M20 116a20 20 0 0 1 20-20h176a20 20 0 0 1 20 20v80a20 20 0 0 1-20 20H40a20 20 0 0 1-20-20z" fill="url(#front)"/>
+  <path d="M40 97.500h176" fill="none" stroke="#ffffff" stroke-opacity=".35" stroke-width="3" stroke-linecap="round"/>
+  <!-- the drop -->
+  <path d="M128 112c14 20 29 36 29 55a29 29 0 0 1-58 0c0-19 15-35 29-55z" fill="url(#drop)"/>
+</svg>

@@ -1,0 +1,12 @@
+/// `fm.app`: the window of the `fm` file manager.
+Package {
+    name: "fm.app"
+    entry: "fm.app.main"
+    caps: [.Fs, .Clock, .Env, .Process]
+    deps: [
+        Dep { name: "fm", caps: [.Fs, .Clock] },
+        Dep { name: "image" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+    ]
+}

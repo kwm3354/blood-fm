@@ -1,0 +1,250 @@
+/// Previews, made only for files on screen. The window writes what it wants to see now into a
+/// `want` file, a few low-priority processes make those pictures, and scrolling rewrites the list.
+namespace fm.app
+
+@derive(Copy, Eq)
+pub enum ThumbState { Waiting, Ready, Bad }
+
+pub struct Thumb {
+    /// Names the picture's files, and changes when the original does.
+    pub id: str
+    pub state: ThumbState = .Waiting
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn has_preview(name: str) -> bool {
+    let t = file_type(name)
+    t == FileType.Picture || t == FileType.Video || std.text.lower(std.path.extension(name) ?? "") == "pdf"
+}
+
+/// The longest side of a picture in a list row, twice its size on screen for sharpness.
+const SMALL: u64 = 52
+
+/// A list and tiles show different sizes, so each has its own picture.
+pub fn thumb_key(path: str, modified_ns: i64, grid: bool) -> str { "${if grid { "big" } else { "small" }} $modified_ns $path" }
+
+pub fn md5_hex(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.crypto.md5(text) {
+        out.push(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Lists the pictures on screen that aren't made yet, one `ID-SIZE URI` a line.
+pub fn App.wanted(mut a: App) -> str {
+    let out = ""
+    let (first, last) = a.on_screen()
+    for r in first..last {
+        let e: view fm.Entry = a.entries[a.rows[r]]
+        if e.kind == std.sys.FileKind.Dir || !has_preview(e.name) { continue }
+        let path = std.path.join(a.hist.current, e.name)
+        let key = thumb_key(path, e.modified_ns, a.grid)
+        if a.thumbs.lookup(key) is .Some(t) {
+            if t.state == ThumbState.Waiting { out.push("${t.id} ${file_uri(path)}\n") }
+        } else {
+            // The PNG on the disk is the same for both sizes, so its name leaves the size out.
+            let id = "${md5_hex("${e.modified_ns} $path")}-${if a.grid { 256 } else { SMALL }}"
+            out.push("$id ${file_uri(path)}\n")
+            a.thumbs.insert(move key, Thumb { id: move id })
+        }
+    }
+    move out
+}
+
+/// Whether a shared thumbnail was made from the file as it was at `mtime` seconds.
+pub fn is_fresh(png: [u8], mtime: i64) -> bool {
+    let mark = "Thumb::MTime"
+    let want = "$mtime"
+    let i: u64 = 0
+    while i + mark.len() + 1 + want.len() < png.len {
+        let same = true
+        for k in 0..mark.len() {
+            if png[i + k] != mark.byte(k) { same = false; break }
+        }
+        if same {
+            for k in 0..want.len() {
+                if png[i + mark.len() + 1 + k] != want.byte(k) { return false }
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn run_quiet(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 20_000_000_000
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Asks the system's own tools for a PNG of at most 256 points.
+priv fn draw_thumb(path: str, uri: str, out: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let ext = std.text.lower(std.path.extension(path) ?? "")
+    if file_type(path) == FileType.Video {
+        // A few seconds in is rarely black; a shorter clip gives its first frame.
+        for at in ["3", "0"] {
+            let ok = run_quiet("ffmpeg", ["-v", "error", "-y", "-ss", at.clone(), "-i", "file:$path", "-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease", out.clone()])
+            if ok && (std.sys.Fs.exists(out) ?? false) { return true }
+        }
+        return false
+    }
+    if ext == "pdf" {
+        // Ubuntu's AppArmor profile lets this program write only under this name.
+        let allowed = "/tmp/.gnome_desktop_thumbnail.blood-fm-${std.path.file_name(out) ?? ""}"
+        let made = run_quiet("evince-thumbnailer", ["-s", "256", uri.clone(), allowed.clone()])
+        let png: Vec<u8> = std.sys.Fs.read(allowed) ?? []
+        let _ = try std.sys.Fs.remove(allowed)
+        if !made || png.is_empty() { return false }
+        let saved = try std.sys.Fs.write(out, png)
+        return saved is .Ok(_)
+    }
+    if ext == "heic" || ext == "avif" { return run_quiet("heif-thumbnailer", ["-s", "256", path.clone(), out.clone()]) }
+    run_quiet("gdk-pixbuf-thumbnailer", ["-s", "256", uri.clone(), out.clone()])
+}
+
+/// The PNG for a file: ours from before, the one Nautilus made, or a new one.
+priv fn find_thumb(id: str, uri: str, cache: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ours = std.path.join(cache, "blood-fm/$id.png")
+    if std.sys.Fs.exists(ours)? { return std.sys.Fs.read(ours)? }
+    let files = parse_file_list(uri)
+    if files.paths.is_empty() { return [] }
+    let mtime = std.sys.Fs.stat(files.paths[0])?.modified.ns / 1_000_000_000
+    for size in ["large", "normal"] {
+        let shared = std.path.join(cache, "thumbnails/$size/${md5_hex(uri)}.png")
+        if std.sys.Fs.exists(shared)? {
+            let png = std.sys.Fs.read(shared)?
+            if is_fresh(png, mtime) { return move png }
+        }
+    }
+    let made = std.path.join(cache, "blood-fm/$id.new.png")
+    if !draw_thumb(files.paths[0], uri, made) { return [] }
+    std.sys.Fs.rename(made, ours)?
+    std.sys.Fs.read(ours)?
+}
+
+/// Width and height in four bytes each, then RGBA, so the window only has to hand it to the GPU.
+pub fn pack_pixels(w: u32, h: u32, pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pixels.len + 8)
+    for n in [w, h] {
+        for shift in [0u32, 8, 16, 24] { out.push(((n >> shift) & 255).to_u8()) }
+    }
+    out.push_bytes(pixels)
+    move out
+}
+
+priv fn word(raw: Vec<u8>, at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at + 1].to_u64() << 8) | (raw[at + 2].to_u64() << 16) | (raw[at + 3].to_u64() << 24)
+}
+
+/// Decodes a PNG and fits it into a square with side `most`, keeping its shape.
+priv fn small_picture(png: Vec<u8>, most: u64) -> image.Image fails { image.Error } {
+    let p = image.png_decode(png, image.Caps.default(), .Libpng)?
+    let long = std.num.max(p.w, p.h).to_u64()
+    if long <= most { return move p }
+    let w = std.num.max(p.w.to_u64() * most / long, 1)
+    let h = std.num.max(p.h.to_u64() * most / long, 1)
+    image.resize(p, w.to_u32(), h.to_u32())?
+}
+
+/// Makes the pictures in `dir/want` until nobody has wanted any for a while.
+pub fn thumb_work(dir: str, slot: str, parent: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache")
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(cache, "blood-fm"))
+    let _ = try std.sys.write_text(std.path.join(dir, "worker-$slot"), "${std.sys.Process.pid()}")
+    let idle: u64 = 0
+    while idle < 300 {
+        let did = false
+        let list = std.sys.Fs.read_text(std.path.join(dir, "want")) ?? ""
+        for line in list.lines() {
+            let gap = line.find(" ") ?? 0
+            if gap < 34 { continue }
+            let base = std.path.join(dir, line[0..gap].clone())
+            let most = std.num.parse_u64(line[33..gap]) ?? 256
+            if std.sys.Fs.exists("$base.rgba") ?? true { continue }
+            if std.sys.Fs.exists("$base.bad") ?? true { continue }
+            // Making the directory is how one of the processes claims a picture.
+            let claim = try std.sys.Fs.create_dir_mode("$base.lock", 448)
+            if claim is .Err(_) { continue }
+            let png: Vec<u8> = find_thumb(line[0..32].clone(), line[gap + 1..line.len()].clone(), cache) ?? []
+            let picture = try small_picture(png, most)
+            if picture is .Ok(p) {
+                let _ = try std.sys.Fs.write("$base.rgba", pack_pixels(p.w, p.h, p.pixels))
+            } else {
+                let _ = try std.sys.write_text("$base.bad", "")
+            }
+            let _ = try std.sys.Fs.remove("$base.lock")
+            did = true
+            // The window may have scrolled on, so look at the list again.
+            break
+        }
+        if did { idle = 0; continue }
+        if !is_alive(parent) { return 0 }
+        idle += 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    0
+}
+
+/// Takes in the pictures that are ready. Returns whether some are still being made.
+priv fn take_thumbs(mut a: App, dir: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let waiting = false
+    let host = ui.WindowHost.main_host()
+    let (first, last) = a.on_screen()
+    for r in first..last {
+        let e: view fm.Entry = a.entries[a.rows[r]]
+        let key = thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, a.grid)
+        let .Some(t) = a.thumbs.lookup(key) else { continue }
+        if t.state != ThumbState.Waiting { continue }
+        let base = std.path.join(dir, t.id)
+        if std.sys.Fs.exists("$base.bad") ?? false {
+            let _ = try std.sys.Fs.remove("$base.bad")
+            t.state = .Bad
+            a.thumbs.insert(move key, move t)
+            continue
+        }
+        let raw: Vec<u8> = std.sys.Fs.read("$base.rgba") ?? []
+        if raw.len() < 12 { waiting = true; continue }
+        let w = word(raw, 0)
+        let h = word(raw, 4)
+        t.state = .Bad
+        if raw.len() == w * h * 4 + 8 {
+            t.image = ui.ImageId.of_host(ui.WindowHost.image(host, 0, raw[8..raw.len()], w, h))
+            t.w = w.to_f32()
+            t.h = h.to_f32()
+            if !t.image.is_none() { t.state = .Ready }
+        }
+        let _ = try std.sys.Fs.remove("$base.rgba")
+        a.thumbs.insert(move key, move t)
+    }
+    waiting
+}
+
+/// The window can hold 256 pictures; past this many, those off screen go. Making them again is
+/// quick, because the PNG stays on the disk.
+const MOST_THUMBS: u64 = 180
+
+priv fn drop_thumbs(mut a: App) needs { ui.WindowHost } {
+    if a.thumbs.len() <= MOST_THUMBS { return }
+    let host = ui.WindowHost.main_host()
+    let seen: Map<str, bool> = Map.new()
+    let (first, last) = a.on_screen()
+    for r in first..last {
+        let e: view fm.Entry = a.entries[a.rows[r]]
+        seen.insert(thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, a.grid), true)
+    }
+    let kept: Map<str, Thumb> = Map.new()
+    for key in a.thumbs.keys_view() {
+        let .Some(t) = a.thumbs.lookup(key) else { continue }
+        if seen.contains(key) { kept.insert(key.clone(), move t); continue }
+        if !t.image.is_none() { let _ = ui.WindowHost.release_image(host, t.image.raw.to_u64()) }
+    }
+    a.thumbs = move kept
+}

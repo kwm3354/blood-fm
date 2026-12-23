@@ -1,0 +1,641 @@
+/// What the window shows and what each action does. No drawing, so tests run it without a screen.
+namespace fm.app
+
+pub const ROW_H: f32 = 30.0
+
+@derive(Eq)
+pub enum Msg {
+    Up
+    Back
+    Forward
+    Refresh
+    Go(str)
+    Select(u64)
+    /// Ctrl+click: adds or removes one row.
+    Toggle(u64)
+    /// Shift+click: everything from the last chosen row to this one.
+    Extend(u64)
+    SelectAll
+    SelectNone
+    Open(u64)
+    OpenSelected
+    Step { by: i64, view: Area, extend: bool }
+    Scroll { dy: f32, view: Area }
+    Filter(str)
+    Sort(fm.SortKey)
+    ToggleHidden
+    Copy
+    Cut
+    Paste
+    /// Right click at a window point, on a row or on empty space.
+    Menu { x: f32, y: f32, row: Option<u64> }
+    Dismiss
+    NewFolder
+    Rename
+    Name(str)
+    SubmitName
+    Trash
+    /// Time to look at how the running jobs are doing.
+    Tick
+    CancelJobs
+    /// The left button went down on a row or on empty space.
+    Press { x: f32, y: f32, row: Option<u64>, extend: bool, toggle: bool, view: Area }
+    Drag { x: f32, y: f32 }
+    /// `copy` is Ctrl held: drop a copy instead of moving.
+    Release { x: f32, y: f32, copy: bool }
+    DragStop
+    /// Another program dropped files here; they are in `App.incoming`.
+    Dropped
+    SetGrid { on: bool, view: Area }
+}
+
+@derive(Copy)
+pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool }
+
+/// The open name prompt: a new folder, or a new name for `renaming`.
+pub struct Prompt {
+    pub text: str
+    pub renaming: Option<str> = .None
+    pub error: str = ""
+}
+
+/// A paste going on in another process, which reports into `dir`.
+pub struct Running {
+    pub dir: str
+    pub into: str
+    pub moving: bool
+    pub seen: fm.Progress = fm.Progress {}
+    /// Ticks since the process was last known to be alive.
+    pub silent: u64 = 0
+}
+
+/// The left button is down.
+@derive(Copy)
+pub struct Press {
+    pub x: f32
+    pub y: f32
+    pub scroll: f32
+    pub row: Option<u64>
+    /// Moving carries the chosen files; otherwise it draws a selection rectangle.
+    pub carries: bool
+    /// The row was one of several chosen, so a plain click must still narrow the choice to it.
+    pub narrow: bool
+    pub moved: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Onto { Nothing, Row(u64), Place(u64) }
+
+/// Files being carried by the mouse, and what is under it.
+@derive(Copy)
+pub struct Carry { pub x: f32, pub y: f32, pub onto: Onto }
+
+pub struct Incoming { pub paths: Vec<str>, pub x: f32, pub y: f32 }
+
+pub struct App {
+    pub hist: fm.History
+    pub home: str = ""
+    pub places: Vec<Place> = []
+    pub entries: Vec<fm.Entry> = []
+    /// Indexes into `entries`, filtered and sorted.
+    pub rows: Vec<u64> = []
+    pub opts: fm.ViewOptions = fm.ViewOptions {}
+    pub filter: str = ""
+    /// The row the keyboard moves from. `marks` says which rows are chosen.
+    pub selected: Option<u64> = .None
+    pub marks: Vec<bool> = []
+    pub picked: u64 = 0
+    /// Where a Shift selection starts.
+    pub anchor: u64 = 0
+    pub scroll: f32 = 0.0
+    pub area: Area = Area { w: 856.0, h: 500.0 }
+    /// Tiles with previews instead of a list.
+    pub grid: bool = false
+    pub grid_changed: bool = false
+    pub thumbs: Map<str, Thumb> = Map.new()
+    pub press: Option<Press> = .None
+    pub carry: Option<Carry> = .None
+    pub band: Option<Band> = .None
+    /// Set when a carry begins, so other programs can be offered the files too.
+    pub carry_out: bool = false
+    pub incoming: Option<Incoming> = .None
+    pub clip: Vec<str> = []
+    pub cutting: bool = false
+    /// Whether the system clipboard works, so a paste asks it rather than `clip`.
+    pub shared: bool = true
+    /// A file list to put on the system clipboard; empty text clears it.
+    pub clip_out: Option<str> = .None
+    pub status: str = ""
+    /// Seconds east of UTC, for showing dates.
+    pub zone: i64 = 0
+    /// A file waiting to be opened in its default program.
+    pub launch: Option<str> = .None
+    pub menu: Option<Menu> = .None
+    pub prompt: Option<Prompt> = .None
+    /// Set when the prompt opens, so the window can put the caret in it.
+    pub focus_prompt: bool = false
+    /// Files waiting to go to the system trash.
+    pub trash: Vec<str> = []
+    /// A paste waiting to be started.
+    pub start: Option<fm.JobSpec> = .None
+    pub jobs: Vec<Running> = []
+}
+
+pub fn App.new(move start: str) -> App { App { hist: fm.History.new(move start) } }
+
+priv fn clamp_scroll(mut a: App) {
+    let l = lay(a.grid, a.area)
+    let most = l.lines(a.rows.len()).to_f32() * l.line_h - a.area.h
+    if a.scroll > most { a.scroll = most }
+    if a.scroll < 0.0 { a.scroll = 0.0 }
+}
+
+priv fn relist(mut a: App) {
+    a.rows = fm.visible(a.entries, a.filter, a.opts)
+    mark_none(mut a)
+    clamp_scroll(mut a)
+}
+
+priv fn mark_none(mut a: App) {
+    a.marks = Vec.filled(a.rows.len(), false)
+    a.picked = 0
+    a.selected = .None
+    a.anchor = 0
+}
+
+priv fn mark(mut a: App, row: u64, on: bool) {
+    if row >= a.marks.len() || a.marks[row] == on { return }
+    a.marks[row] = on
+    if on { a.picked += 1 } else { a.picked -= 1 }
+}
+
+priv fn mark_only(mut a: App, row: u64) {
+    mark_none(mut a)
+    if row >= a.rows.len() { return }
+    mark(mut a, row, true)
+    a.selected = .Some(row)
+    a.anchor = row
+}
+
+/// Chooses everything between the anchor and `row`.
+priv fn mark_to(mut a: App, row: u64) {
+    if row >= a.rows.len() { return }
+    let from = if a.selected is .None { row } else { a.anchor }
+    mark_none(mut a)
+    for i in std.num.min(from, row)..std.num.max(from, row) + 1 { mark(mut a, i, true) }
+    a.anchor = from
+    a.selected = .Some(row)
+}
+
+/// Rereads the current folder. A failure shows in the status line and leaves the list empty.
+pub fn App.load(mut a: App) needs { std.sys.Fs } {
+    a.status = ""
+    a.entries = try { fm.read_dir(a.hist.current)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.status = "Не удалось открыть папку: ${kind.message()}"
+            []
+        }
+    }
+    relist(mut a)
+}
+
+/// Rereads the folder, keeping what was chosen.
+pub fn App.reload(mut a: App) needs { std.sys.Fs } {
+    let kept: Map<str, bool> = Map.new()
+    for row in 0..a.rows.len() {
+        if a.marks[row] { kept.insert(a.entries[a.rows[row]].name.clone(), true) }
+    }
+    let note = a.status.clone()
+    a.load()
+    if a.status.is_empty() { a.status = move note }
+    if kept.len() == 0 { return }
+    for row in 0..a.rows.len() {
+        if kept.contains(a.entries[a.rows[row]].name) {
+            mark(mut a, row, true)
+            a.selected = .Some(row)
+            a.anchor = row
+        }
+    }
+}
+
+priv fn arrive(mut a: App) needs { std.sys.Fs } {
+    a.filter = ""
+    a.scroll = 0.0
+    a.load()
+}
+
+/// The chosen rows, top to bottom.
+pub fn App.picked_paths(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..a.rows.len() {
+        if a.marks[row] { out.push(std.path.join(a.hist.current, a.entries[a.rows[row]].name)) }
+    }
+    move out
+}
+
+/// The chosen file, when exactly one is.
+pub fn App.selected_path(a: App) -> Option<str> {
+    if a.picked != 1 { return .None }
+    for row in 0..a.rows.len() {
+        if a.marks[row] { return .Some(std.path.join(a.hist.current, a.entries[a.rows[row]].name)) }
+    }
+    .None
+}
+
+pub fn App.picked_size(a: App) -> u64 {
+    let sum: u64 = 0
+    for row in 0..a.rows.len() {
+        if a.marks[row] && a.entries[a.rows[row]].kind == std.sys.FileKind.File { sum += a.entries[a.rows[row]].size }
+    }
+    sum
+}
+
+priv fn open_row(mut a: App, row: u64) needs { std.sys.Fs } {
+    if row >= a.rows.len() { return }
+    let path = std.path.join(a.hist.current, a.entries[a.rows[row]].name)
+    let kind = a.entries[a.rows[row]].kind
+    // A link opens as whatever it points to.
+    if kind == std.sys.FileKind.Symlink {
+        path = std.sys.Fs.resolve(path) ?? path.clone()
+        kind = try { std.sys.Fs.stat(path)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
+    }
+    if kind == std.sys.FileKind.Dir {
+        a.hist.go(move path)
+        arrive(mut a)
+    } else {
+        a.launch = .Some(move path)
+    }
+}
+
+priv fn step(mut a: App, by: i64, extend: bool) {
+    let n = a.rows.len().to_i64()
+    if n == 0 { return }
+    let at: i64 = match a.selected { .Some(r) => r.to_i64() + by, .None => 0 }
+    if at < 0 { at = 0 }
+    if at >= n { at = n - 1 }
+    if extend { mark_to(mut a, at.to_u64()) } else { mark_only(mut a, at.to_u64()) }
+    reveal(mut a, at.to_u64())
+    clamp_scroll(mut a)
+}
+
+/// Scrolls just enough to show `row`.
+priv fn reveal(mut a: App, row: u64) {
+    let l = lay(a.grid, a.area)
+    let top = (row / l.cols).to_f32() * l.line_h
+    if top < a.scroll { a.scroll = top }
+    if top + l.line_h > a.scroll + a.area.h { a.scroll = top + l.line_h - a.area.h }
+}
+
+priv fn take(mut a: App, cutting: bool) {
+    let paths = a.picked_paths()
+    if paths.is_empty() { return }
+    let what = if paths.len() == 1 { paths[0].clone() } else { "файлов и папок: ${paths.len()}" }
+    a.status = if cutting { "Вырезано: $what" } else { "Скопировано: $what" }
+    a.clip = move paths
+    a.cutting = cutting
+    a.clip_out = .Some(file_list_text(a.clip, cutting))
+}
+
+/// Hands the clipboard's files to a new job; a cut list can be pasted once.
+priv fn paste(mut a: App) {
+    if a.clip.is_empty() {
+        a.status = "В буфере обмена нет файлов"
+        return
+    }
+    a.status = ""
+    a.start = .Some(fm.JobSpec { paths: a.clip.clone(), into: a.hist.current.clone(), moving: a.cutting })
+    if a.cutting {
+        a.clip = []
+        a.cutting = false
+        a.clip_out = .Some("")
+    }
+}
+
+/// The pointer moved with the button down.
+priv fn drag(mut a: App, x: f32, y: f32) {
+    let .Some(p) = a.press else { return }
+    let far = std.num.max((x - p.x).abs(), (y - p.y).abs()) >= 6.0
+    if !p.moved && !far { return }
+    if !p.moved {
+        p.moved = true
+        a.press = .Some(p)
+        a.status = ""
+        if p.carries { a.carry_out = true }
+    }
+    if p.carries {
+        a.carry = .Some(Carry { x, y, onto: a.onto(x, y) })
+        return
+    }
+    let b = a.band_to(p, x, y)
+    let l = lay(a.grid, a.area)
+    mark_none(mut a)
+    for row in 0..a.rows.len() {
+        if b.covers(row, l) {
+            if a.picked == 0 { a.anchor = row }
+            mark(mut a, row, true)
+            a.selected = .Some(row)
+        }
+    }
+    a.band = .Some(b)
+}
+
+/// The folder files would land in if let go at a window point.
+priv fn App.onto(a: App, x: f32, y: f32) -> Onto {
+    if a.place_at(x, y) is .Some(i) { return .Place(i) }
+    if a.row_at(x, y) is .Some(row) {
+        // A folder can't be dropped on itself.
+        if a.entries[a.rows[row]].kind == std.sys.FileKind.Dir && !(a.carry_ours() && a.marks[row]) { return .Row(row) }
+    }
+    .Nothing
+}
+
+priv fn App.carry_ours(a: App) -> bool { a.press is .Some(_) }
+
+priv fn App.folder_of(a: App, onto: Onto) -> Option<str> {
+    match onto {
+        .Nothing => .None
+        .Row(row) => .Some(std.path.join(a.hist.current, a.entries[a.rows[row]].name))
+        .Place(i) => .Some(a.places[i].path.clone())
+    }
+}
+
+priv fn release(mut a: App, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
+    let .Some(p) = a.press else { return }
+    let carried = a.carry is .Some(_)
+    let onto = if carried { a.onto(x, y) } else { Onto.Nothing }
+    a.press = .None
+    a.carry = .None
+    a.band = .None
+    if !p.moved {
+        if p.narrow && p.row is .Some(row) { mark_only(mut a, row) }
+        return
+    }
+    if !carried { return }
+    let .Some(into) = a.folder_of(onto) else { return }
+    let paths = a.picked_paths()
+    if paths.is_empty() { return }
+    // Like other file managers: a move on one disk, a copy to another.
+    let moving = !copy && fm.same_disk(paths[0], into)
+    a.start = .Some(fm.JobSpec { paths: move paths, into: move into, moving })
+}
+
+priv fn press(mut a: App, x: f32, y: f32, row: Option<u64>, extend: bool, toggle: bool) {
+    a.status = ""
+    // Tiles fill the whole folder, so the gaps between them count as empty space.
+    let hit = if a.grid && a.in_gap(x, y) { Option<u64>.None } else { row }
+    let p = Press { x, y, scroll: a.scroll, row: hit, carries: false, narrow: false }
+    if hit is .Some(r) {
+        if r >= a.rows.len() { return }
+        let was = a.marks[r]
+        if extend { mark_to(mut a, r) }
+        else if toggle {
+            mark(mut a, r, !was)
+            a.selected = .Some(r)
+            a.anchor = r
+        }
+        else if was && a.picked > 1 { p.narrow = true }
+        else { mark_only(mut a, r) }
+        // In a list only the name is a handle, so the rest of the row can start a rectangle.
+        let name_w = std.text.char_count(a.entries[a.rows[r]].name).to_f32() * 8.0 + 66.0
+        p.carries = a.marks[r] && (a.grid || was || x < SIDE_W + LIST_PAD + name_w)
+    } else if !extend && !toggle {
+        mark_none(mut a)
+    }
+    a.press = .Some(p)
+}
+
+priv fn job_result(p: fm.Progress, moving: bool) -> str {
+    match p.phase {
+        .Canceled => if moving { "Отменено" } else { "Отменено. Уже скопированное осталось на месте" }
+        .Failed => if p.items > 0 { "Вставлено: ${p.items}. Ошибка: ${p.trouble}" } else { "Не вставлено: ${p.trouble}" }
+        // Nothing done means the files were cut and pasted into the folder they are in.
+        _ => if p.items > 0 { "Вставлено: ${p.items}" } else { "Файлы уже здесь" }
+    }
+}
+
+/// Reads every job's progress and drops the finished ones.
+priv fn poll(mut a: App) needs { std.sys.Fs } {
+    let left: Vec<Running> = []
+    let changed = false
+    for old in a.jobs {
+        let job = Running { dir: old.dir.clone(), into: old.into.clone(), moving: old.moving, silent: old.silent }
+        job.seen = fm.parse_progress(std.sys.Fs.read_text(std.path.join(job.dir, "progress")) ?? "") ?? fm.Progress {}
+        // Give a process ten seconds to start, and its last report a moment to land.
+        if job.seen.phase == fm.Phase.Running && job.silent > (if job.seen.pid == 0 { 100 } else { 3 }) {
+            job.seen.phase = .Failed
+            job.seen.trouble = "копирование прервалось"
+        }
+        if job.seen.phase == fm.Phase.Running {
+            left.push(move job)
+            continue
+        }
+        a.status = job_result(job.seen, job.moving)
+        for name in ["job", "progress", "cancel"] { let _ = try std.sys.Fs.remove(std.path.join(job.dir, name)) }
+        let _ = try std.sys.Fs.remove(job.dir)
+        changed = true
+    }
+    a.jobs = move left
+    if changed { a.reload() }
+}
+
+priv fn cancel_jobs(a: App) needs { std.sys.Fs } {
+    for job in a.jobs { let _ = try std.sys.write_text(std.path.join(job.dir, "cancel"), "") }
+}
+
+priv fn select_name(mut a: App, name: str) {
+    for r in 0..a.rows.len() {
+        if a.entries[a.rows[r]].name == name {
+            a.selected = .Some(r)
+            step(mut a, 0, false)
+            return
+        }
+    }
+}
+
+/// Why `name` can't be a file name, or empty text.
+pub fn name_problem(name: str) -> str {
+    if name.is_empty() { return "Введите имя" }
+    if name == "." || name == ".." || name.contains("/") { return "Такое имя нельзя использовать" }
+    ""
+}
+
+/// Creates or renames, never replacing something that already has the name.
+priv fn apply_name(dir: str, name: str, renaming: Option<str>) -> str needs { std.sys.Fs } {
+    let to = std.path.join(dir, name)
+    try {
+        if renaming is .Some(from) {
+            if from == to { return "" }
+            if std.sys.Fs.exists(to)? { return "Это имя уже занято" }
+            std.sys.Fs.rename(from, to)?
+        } else {
+            std.sys.Fs.create_dir_mode(to, 493)?
+        }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .Exists { "Это имя уже занято" } else { "Не получилось: ${kind.message()}" }
+    }
+}
+
+priv fn submit(mut a: App) needs { std.sys.Fs } {
+    let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
+    let name = p.text.trim()
+    let problem = name_problem(name)
+    if problem.is_empty() { problem = apply_name(a.hist.current, name, p.renaming) }
+    if !problem.is_empty() {
+        a.prompt = .Some(Prompt { error: move problem, text: p.text.clone(), renaming: p.renaming.clone() })
+        return
+    }
+    a.load()
+    select_name(mut a, name)
+}
+
+pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
+    // Anything chosen or clicked closes the menu.
+    if msg is .Tick { poll(mut a); return }
+    a.menu = .None
+    match move msg {
+        .Up => {
+            let .Some(up) = std.path.parent_view(a.hist.current) else { return }
+            let to = up.to_owned()
+            a.hist.go(move to)
+            arrive(mut a)
+        }
+        .Back => if a.hist.go_back() { arrive(mut a) }
+        .Forward => if a.hist.go_forward() { arrive(mut a) }
+        .Refresh => {
+            a.status = ""
+            a.reload()
+        }
+        .Go(path) => {
+            a.hist.go(move path)
+            arrive(mut a)
+        }
+        .Select(row) => {
+            a.status = ""
+            mark_only(mut a, row)
+        }
+        .Toggle(row) => {
+            a.status = ""
+            if row < a.rows.len() {
+                mark(mut a, row, !a.marks[row])
+                a.selected = .Some(row)
+                a.anchor = row
+            }
+        }
+        .Extend(row) => {
+            a.status = ""
+            mark_to(mut a, row)
+        }
+        .SelectAll => {
+            a.status = ""
+            for row in 0..a.rows.len() { mark(mut a, row, true) }
+        }
+        .SelectNone => mark_none(mut a)
+        .Open(row) => open_row(mut a, row)
+        .OpenSelected => {
+            if a.picked != 1 { return }
+            for row in 0..a.rows.len() {
+                if a.marks[row] {
+                    open_row(mut a, row)
+                    return
+                }
+            }
+        }
+        .Step { by, view, extend } => {
+            a.area = view
+            a.status = ""
+            step(mut a, by, extend)
+        }
+        .Scroll { dy, view } => {
+            a.area = view
+            a.scroll += dy
+            clamp_scroll(mut a)
+        }
+        .Filter(text) => {
+            a.filter = move text
+            a.scroll = 0.0
+            relist(mut a)
+        }
+        .Sort(key) => {
+            a.opts.descending = a.opts.key == key && !a.opts.descending
+            a.opts.key = key
+            relist(mut a)
+        }
+        .ToggleHidden => {
+            a.opts.show_hidden = !a.opts.show_hidden
+            relist(mut a)
+        }
+        .Copy => take(mut a, false)
+        .Cut => take(mut a, true)
+        .Paste => paste(mut a)
+        .Menu { x, y, row } => {
+            // A right click on a chosen file is about all of them.
+            if row is .Some(r) {
+                if r < a.marks.len() && !a.marks[r] { mark_only(mut a, r) }
+            } else {
+                mark_none(mut a)
+            }
+            a.press = .None
+            a.menu = .Some(Menu { x, y, on_file: row is .Some(_), many: a.picked > 1 })
+        }
+        .Dismiss => a.prompt = .None
+        .NewFolder => {
+            a.prompt = .Some(Prompt { text: "Новая папка" })
+            a.focus_prompt = true
+        }
+        .Rename => {
+            let .Some(path) = a.selected_path() else { return }
+            a.prompt = .Some(Prompt { text: std.path.file_name(path) ?? "", renaming: .Some(path.clone()) })
+            a.focus_prompt = true
+        }
+        .Name(text) => {
+            let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
+            a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() })
+        }
+        .SubmitName => submit(mut a)
+        .Trash => a.trash = a.picked_paths()
+        .Tick => ()
+        .Press { x, y, row, extend, toggle, view } => {
+            a.area = view
+            press(mut a, x, y, row, extend, toggle)
+        }
+        .Drag { x, y } => drag(mut a, x, y)
+        .Release { x, y, copy } => release(mut a, x, y, copy)
+        .DragStop => {
+            a.press = .None
+            a.carry = .None
+            a.band = .None
+        }
+        .Dropped => {
+            let .Some(got) = std.mem.replace(mut a.incoming, .None) else { return }
+            if got.paths.is_empty() { return }
+            let into = a.folder_of(a.onto(got.x, got.y)) ?? a.hist.current.clone()
+            a.start = .Some(fm.JobSpec { paths: got.paths.clone(), into: move into, moving: false })
+        }
+        .SetGrid { on, view } => {
+            a.area = view
+            a.grid = on
+            a.grid_changed = true
+            a.scroll = 0.0
+            // Only scrolls to the chosen files; which ones are chosen stays the same.
+            if a.selected is .Some(row) { reveal(mut a, row) }
+            clamp_scroll(mut a)
+        }
+        .CancelJobs => cancel_jobs(a)
+    }
+}
+
+/// `1536` is `1.5 КБ`.
+pub fn human_size(n: u64) -> str {
+    let units: [str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+    let unit: u64 = 0
+    let whole = n
+    let rest: u64 = 0
+    while whole >= 1024 && unit < 4 {
+        rest = whole % 1024
+        whole = whole / 1024
+        unit += 1
+    }
+    if unit == 0 || whole >= 100 { return "$whole ${units[unit]}" }
+    "$whole.${rest * 10 / 1024} ${units[unit]}"
+}

@@ -1,0 +1,51 @@
+/// The file list format shared with Nautilus and other programs.
+namespace fm.app
+
+pub struct FileList { pub paths: Vec<str>, pub cutting: bool }
+
+/// `/a b` is `file:///a%20b`.
+pub fn file_uri(path: str) -> str {
+    let out = "file://"
+    let bytes: [u8] = path
+    for b in bytes {
+        let plain = b < 128 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            // The rest of what GLib leaves alone: shared thumbnails are named after its spelling.
+            || "/-_.~!$$&'()*+,:=@".contains(std.text.from_utf8_lossy([b])))
+        if plain {
+            out.push(std.text.from_utf8_lossy([b]))
+        } else {
+            let hi = std.enc.hex_digit_upper((b >> 4).to_u64())
+            let lo = std.enc.hex_digit_upper((b & 15).to_u64())
+            out.push(std.text.from_utf8_lossy(['%', hi, lo]))
+        }
+    }
+    move out
+}
+
+/// `copy` or `cut`, then one URI per line.
+pub fn file_list_text(paths: Vec<str>, cutting: bool) -> str {
+    let out = if cutting { "cut" } else { "copy" }
+    for p in paths {
+        out.push("\n")
+        out.push(file_uri(p))
+    }
+    move out
+}
+
+/// Reads that format or a plain `text/uri-list`. Anything that isn't a local file is skipped.
+pub fn parse_file_list(text: str) -> FileList {
+    let paths: Vec<str> = []
+    let cutting = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line == "cut" { cutting = true }
+        if !line.starts_with("file://") { continue }
+        // `file://host/path` names the same file as `file:///path`.
+        let at = line.find_from("/", 7) ?? line.len()
+        if at == line.len() { continue }
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, line[at..line.len()])
+        paths.push(move path)
+    }
+    FileList { paths: move paths, cutting }
+}

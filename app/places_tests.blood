@@ -1,0 +1,37 @@
+namespace fm.app
+
+test "standard folders come from the user's settings" {
+    let text = "# comment\nXDG_MUSIC_DIR=\"$$HOME/Музыка\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Загрузки\"\n"
+    let p = parse_user_dirs(text, "/home/me")
+    assert p.len() == 2
+    assert p[0].path == "/home/me/Загрузки" && p[0].name == "Загрузки"
+    assert p[1].path == "/home/me/Музыка"
+}
+
+test "the path starts at home when inside it, at the disk otherwise" {
+    let c = crumbs("/home/me/a/b", "/home/me", 9)
+    assert c.len() == 3 && c[0].path == "/home/me" && c[2].name == "b"
+    let d = crumbs("/usr/lib", "/home/me", 9)
+    assert d.len() == 3 && d[0].path == "/" && d[1].path == "/usr"
+    assert crumbs("/", "/home/me", 9).len() == 1
+}
+
+test "a long path keeps its end" {
+    let c = crumbs("/a/b/c/d/e", "/home/me", 3)
+    assert c.len() == 3 && c[2].name == "e" && c[0].name == "c"
+}
+
+test "going to a place opens it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/x/y")?
+        let a = App.new("/")
+        update(mut a, .Go("/x"))
+        assert a.hist.current == "/x" && a.rows.len() == 1
+    }
+}
+
+test "file types by extension, ignoring case" {
+    assert file_type("Фото.JPG") == FileType.Picture
+    assert file_type("a.tar.gz") == FileType.Archive
+    assert file_type("README") == FileType.Plain
+}

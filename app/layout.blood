@@ -1,0 +1,94 @@
+/// Where rows and tiles are, for drawing, the mouse and the keyboard alike.
+namespace fm.app
+
+/// The part of the window that shows files. The window can be resized, so messages carry it.
+@derive(Copy, Eq)
+pub struct Area { pub w: f32, pub h: f32 }
+
+pub const TILE_W: f32 = 136.0
+pub const TILE_H: f32 = 140.0
+/// The files start this far from the sidebar.
+const LIST_PAD: f32 = 8.0
+
+/// A list is a grid with one column.
+@derive(Copy)
+pub struct Lay { pub cols: u64, pub cell_w: f32, pub line_h: f32 }
+
+pub fn lay(grid: bool, area: Area) -> Lay {
+    if !grid { return Lay { cols: 1, cell_w: area.w, line_h: ROW_H } }
+    let fit = (area.w / TILE_W).to_u64()
+    let cols = if fit == 0 { 1 } else { fit }
+    Lay { cols, cell_w: area.w / cols.to_f32(), line_h: TILE_H }
+}
+
+pub fn Lay.lines(l: Lay, n: u64) -> u64 { (n + l.cols - 1) / l.cols }
+
+/// The rows on screen: from the first up to, not including, the second.
+pub fn App.on_screen(a: App) -> (u64, u64) {
+    let l = lay(a.grid, a.area)
+    let first = (a.scroll / l.line_h).to_u64() * l.cols
+    let last = first + ((a.area.h / l.line_h).to_u64() + 2) * l.cols
+    (std.num.min(first, a.rows.len()), std.num.min(last, a.rows.len()))
+}
+
+/// The row under a window point.
+pub fn App.row_at(a: App, x: f32, y: f32) -> Option<u64> {
+    let l = lay(a.grid, a.area)
+    let cx = x - SIDE_W - LIST_PAD
+    let cy = y - BAR_H - HEAD_H
+    if cx < 0.0 || cy < 0.0 || cx >= a.area.w || cy >= a.area.h { return .None }
+    let col = std.num.min((cx / l.cell_w).to_u64(), l.cols - 1)
+    let row = ((cy + a.scroll) / l.line_h).to_u64() * l.cols + col
+    if row < a.rows.len() { .Some(row) } else { .None }
+}
+
+/// Whether a window point is between tiles: beside a picture, or below its name.
+pub fn App.in_gap(a: App, x: f32, y: f32) -> bool {
+    let l = lay(a.grid, a.area)
+    let cx = x - SIDE_W - LIST_PAD
+    let cy = y - BAR_H - HEAD_H + a.scroll
+    let inside_x = cx - (cx / l.cell_w).floor() * l.cell_w
+    let inside_y = cy - (cy / l.line_h).floor() * l.line_h
+    inside_x < 10.0 || inside_x > l.cell_w - 10.0 || inside_y < 5.0 || inside_y > l.line_h - 8.0
+}
+
+/// The sidebar folder under a window point.
+pub fn App.place_at(a: App, x: f32, y: f32) -> Option<u64> {
+    if x < 0.0 || x >= SIDE_W || y < 40.0 { return .None }
+    let i = ((y - 40.0) / 34.0).to_u64()
+    if i < a.places.len() { .Some(i) } else { .None }
+}
+
+/// A rectangle being drawn with the mouse, in the coordinates of the files, scrolling included.
+@derive(Copy)
+pub struct Band { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub fn App.band_to(a: App, from: Press, x: f32, y: f32) -> Band {
+    Band {
+        x0: std.num.min(from.x, x) - SIDE_W - LIST_PAD, x1: std.num.max(from.x, x) - SIDE_W - LIST_PAD
+        y0: std.num.min(from.y + from.scroll, y + a.scroll) - BAR_H - HEAD_H
+        y1: std.num.max(from.y + from.scroll, y + a.scroll) - BAR_H - HEAD_H
+    }
+}
+
+pub fn Band.covers(b: Band, row: u64, l: Lay) -> bool {
+    let x = (row % l.cols).to_f32() * l.cell_w
+    let y = (row / l.cols).to_f32() * l.line_h
+    x < b.x1 && x + l.cell_w > b.x0 && y < b.y1 && y + l.line_h > b.y0
+}
+
+/// A file name in at most two lines of `per` letters, keeping its end, where the extension is.
+pub fn two_lines(name: str, per: u64) -> (str, str) {
+    let starts: Vec<u64> = []
+    for i in 0..name.len() {
+        // Every letter starts with a byte that isn't a UTF-8 continuation.
+        if (name.byte(i) & 0xc0) != 0x80 { starts.push(i) }
+    }
+    let n = starts.len()
+    if n <= per { return (name.clone(), "") }
+    let cut = starts[per]
+    if n <= per * 2 { return (name[0..cut].clone(), name[cut..name.len()].clone()) }
+    let head = starts[per + per / 2 - 1]
+    let tail = starts[n - per / 2]
+    (name[0..cut].clone(), "${name[cut..head]}…${name[tail..name.len()]}")
+}

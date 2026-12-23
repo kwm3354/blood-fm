@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Blood Files
+Name[ru]=Файлы Blood
+Comment=Fast file manager
+Comment[ru]=Быстрый файловый менеджер
+Exec=@BIN@ %f
+Icon=blood-fm
+Terminal=false
+Categories=System;FileTools;FileManager;
+StartupWMClass=Blood-fm

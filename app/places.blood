@@ -1,0 +1,54 @@
+/// Sidebar folders and the clickable path.
+namespace fm.app
+
+@derive(Eq)
+pub struct Place { pub name: str, pub path: str }
+
+/// Folders from `user-dirs.dirs` text such as `XDG_MUSIC_DIR="$HOME/Музыка"`, in a useful order.
+pub fn parse_user_dirs(text: str, home: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for key in ["DESKTOP", "DOWNLOAD", "DOCUMENTS", "PICTURES", "VIDEOS", "MUSIC"] {
+        let start = "XDG_${key}_DIR=\"$$HOME/"
+        for line in text.lines() {
+            let l = line.trim()
+            if !l.starts_with(start) || !l.ends_with("\"") || l.len() <= start.len() + 1 { continue }
+            let name = l[start.len()..l.len() - 1].clone()
+            let path = std.path.join(home, name)
+            out.push(Place { name: move name, path: move path })
+        }
+    }
+    move out
+}
+
+/// Home, the user's standard folders that exist, and the whole disk.
+pub fn load_places(home: str) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = [Place { name: "Домашняя папка", path: home.clone() }]
+    let text = std.sys.Fs.read_text(std.path.join(home, ".config/user-dirs.dirs")) ?? ""
+    for p in parse_user_dirs(text, home) {
+        if std.sys.Fs.exists(p.path) ?? false { out.push(Place { name: p.name.clone(), path: p.path.clone() }) }
+    }
+    out.push(Place { name: "Весь диск", path: "/" })
+    move out
+}
+
+/// Each step from the root (or home) to `path`. Only the last `most` are kept.
+pub fn crumbs(path: str, home: str, most: u64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let at = path.clone()
+    loop {
+        if at == home {
+            out.push(Place { name: "Домашняя папка", path: at.clone() })
+            break
+        }
+        let .Some(up) = std.path.parent_view(at) else {
+            out.push(Place { name: "Диск", path: "/" })
+            break
+        }
+        let next = up.to_owned()
+        out.push(Place { name: std.path.file_name(at) ?? "/", path: at.clone() })
+        at = move next
+    }
+    out.truncate(most)
+    out.reverse()
+    move out
+}

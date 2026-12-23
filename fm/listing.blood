@@ -1,0 +1,100 @@
+/// Reading, sorting and filtering one directory.
+namespace fm
+
+@derive(Copy, Eq)
+pub enum SortKey { Name, Size, Modified }
+
+@derive(Copy)
+pub struct ViewOptions {
+    pub key: SortKey = .Name
+    pub descending: bool = false
+    pub show_hidden: bool = false
+}
+
+pub struct Entry {
+    pub name: str
+    /// Lowercase name, computed once so sorting and filtering allocate nothing per comparison.
+    pub folded: str
+    pub kind: std.sys.FileKind
+    pub size: u64 = 0
+    pub modified_ns: i64 = 0
+}
+
+/// Reads `dir`. An entry that vanishes or can't be read between listing and `stat` keeps its
+/// name with zero size, so one bad file never hides the rest of the directory.
+pub fn read_dir(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.list(dir)?
+    let out: Vec<Entry> = Vec.with_capacity(raw.len())
+    for item in raw {
+        let entry = Entry { name: item.name.clone(), folded: std.text.lower(item.name), kind: item.kind }
+        let meta = try std.sys.Fs.stat(std.path.join(dir, item.name))
+        if meta is .Ok(st) {
+            entry.size = st.len
+            entry.modified_ns = st.modified.ns
+        }
+        out.push(move entry)
+    }
+    move out
+}
+
+pub fn is_hidden(name: str) -> bool { name.starts_with(".") }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Text order, with runs of digits compared as numbers: `file_4` before `file_39`.
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let i0 = i
+            let j0 = j
+            while i < a.len() && is_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && is_digit(b.byte(j)) { j += 1 }
+            // Without leading zeros, more digits is a bigger number.
+            if i - i0 != j - j0 { return if i - i0 < j - j0 { .Less } else { .Greater } }
+            for k in 0..i - i0 {
+                let x = a.byte(i0 + k)
+                let y = b.byte(j0 + k)
+                if x != y { return if x < y { .Less } else { .Greater } }
+            }
+        } else {
+            let x = a.byte(i)
+            let y = b.byte(j)
+            if x != y { return if x < y { .Less } else { .Greater } }
+            i += 1
+            j += 1
+        }
+    }
+    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
+}
+
+priv fn compare(a: Entry, b: Entry, opts: ViewOptions) -> Ordering {
+    let a_dir = a.kind == std.sys.FileKind.Dir
+    let b_dir = b.kind == std.sys.FileKind.Dir
+    // Folders stay on top in both directions.
+    if a_dir != b_dir { return if a_dir { .Less } else { .Greater } }
+    let by_key: Ordering = match opts.key {
+        .Name => natural_cmp(a.folded, b.folded)
+        .Size => if a.size < b.size { .Less } else if a.size > b.size { .Greater } else { .Equal }
+        .Modified => if a.modified_ns < b.modified_ns { .Less } else if a.modified_ns > b.modified_ns { .Greater } else { .Equal }
+    }
+    if by_key is .Equal { return std.text.cmp(a.name, b.name) }
+    if !opts.descending { return by_key }
+    if by_key is .Less { .Greater } else { .Less }
+}
+
+/// Indexes into `entries` to show, in order. Filtering never rereads the disk.
+pub fn visible(entries: Vec<Entry>, filter: str, opts: ViewOptions) -> Vec<u64> {
+    let needle = std.text.lower(filter)
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if !opts.show_hidden && is_hidden(entries[i].name) { continue }
+        if !needle.is_empty() && !entries[i].folded.contains(needle) { continue }
+        out.push(i)
+    }
+    out.sort_by { a, b => compare(entries[a], entries[b], opts) }
+    move out
+}

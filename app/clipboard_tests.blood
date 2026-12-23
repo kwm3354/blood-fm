@@ -1,0 +1,19 @@
+namespace fm.app
+
+test "paths with spaces and Cyrillic survive a round trip" {
+    let paths: Vec<str> = ["/tmp/Моё фото 1.jpg", "/a/100%.txt"]
+    let text = file_list_text(paths, true)
+    let back = parse_file_list(text)
+    assert back.cutting && back.paths.len() == 2
+    assert back.paths[0] == "/tmp/Моё фото 1.jpg" && back.paths[1] == "/a/100%.txt"
+}
+
+test "the text is what Nautilus writes" {
+    assert file_list_text(["/a b"], false) == "copy\nfile:///a%20b"
+}
+
+test "a plain URI list pastes as a copy, and web links are skipped" {
+    let got = parse_file_list("file:///a.txt\r\nhttps://example.com/x\r\nfile://host/b.txt\r\n")
+    assert !got.cutting && got.paths.len() == 2
+    assert got.paths[0] == "/a.txt" && got.paths[1] == "/b.txt"
+}

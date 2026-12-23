@@ -1,0 +1,5 @@
+/// `fm`: a fast file manager. The core has no UI and is tested on an in-memory file system.
+Package {
+    name: "fm"
+    caps: [.Fs, .Clock]
+}
