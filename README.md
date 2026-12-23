@@ -1,91 +1,92 @@
 # blood-fm
 
-A small, fast file manager for Linux (X11), written in [Blood](https://github.com/anomalyco/blood), a pre-alpha systems language. The interface and this README are in Russian.
+[Русский](README.ru.md)
 
-Файловый менеджер для Linux на языке [Blood](https://github.com/anomalyco/blood). Рисует окно сам, через видеокарту, без GTK и Qt.
+A small, fast file manager for Linux, written in [Blood](https://github.com/anomalyco/blood), a pre-alpha systems language. It draws its own window on the GPU, without GTK or Qt.
 
-![Список](assets/list.png)
-![Плитка](assets/tiles.png)
+![List view](assets/list.png)
+![Tiles with previews and the context menu](assets/tiles.png)
 
-## Зачем
+## Why
 
-Nautilus долго открывал мою папку «Загрузки»: окно уже есть, внутри пусто, процессор занят, и только потом всё появляется разом. Диск при этом быстрый. Захотелось папку, которая открывается сразу, и заодно попробовать новый язык.
+Nautilus took a long time to open my Downloads folder: the window was there, empty, with the CPU busy, and then everything appeared at once. The disk is fast. I wanted a folder that opens right away, and an excuse to try a new language.
 
-### Почему Nautilus тормозит
+### Why Nautilus is slow here
 
-Сначала я думал на превью. Замеры показали, что дело не в них.
+My first guess was previews. The measurements say otherwise.
 
-Папка на 446 объектов, Nautilus 46.4, GTK 4.14.5, Ubuntu 24.04, Xeon E5-2670, SATA SSD. Время от запуска:
+A folder with 446 items, Nautilus 46.4, GTK 4.14.5, Ubuntu 24.04, Xeon E5-2670, SATA SSD. Time from launch:
 
-| Что открываем | Появилось окно | Появились файлы |
+| What opens | Window appears | Files appear |
 |---|---|---|
-| Nautilus, превью уже готовы | 0.8 с | 1.9 с |
-| Nautilus, превью выключены | 0.8 с | 1.9 с |
-| Nautilus, превью делаются с нуля | 0.8 с | 1.9 с |
-| blood-fm | 1.0 с | 1.0 с |
+| Nautilus, previews already cached | 0.8 s | 1.9 s |
+| Nautilus, previews turned off | 0.8 s | 1.9 s |
+| Nautilus, previews made from scratch | 0.8 s | 1.9 s |
+| blood-fm | 1.0 s | 1.0 s |
 
-- **Превью не задерживают список.** С ними и без них файлы появляются в один и тот же момент. Но сами превью стоят процессора: с нуля их создание удвоило его расход, с 1.8 до 3.6 с.
-- **Диск ни при чём.** `ls -lA` читает ту же папку за 9 мс.
-- **Больше секунды окно стоит пустым, и одно ядро занято почти полностью.** В снимках стека в это время в основном создание и раскладка виджетов GTK. Похоже, интерфейс строится для большой пачки файлов сразу, и только потом показывается.
+- **Previews don't delay the list.** Files appear at the same moment with and without them. Previews do cost CPU time: making them from scratch doubled it, from 1.8 to 3.6 s.
+- **It isn't the disk.** `ls -lA` reads the same folder in 9 ms.
+- **The window stays empty for over a second with one core almost fully busy.** Stack samples from that time mostly show GTK creating and laying out widgets. It looks like the interface is built for a large batch of files first and shown only after that.
 
-Как мерил: виртуальный экран Xvfb, папка уже в кэше диска, по 1–2 запуска на строку. Nautilus рисовал без видеокарты (`GSK_RENDERER=cairo`), blood-fm через Vulkan. На обычном рабочем столе цифры будут другими. Стеки снимал без отладочных символов, поэтому последний вывод — объяснение, которое сходится с данными, а не доказательство.
+How I measured: an Xvfb virtual screen, the folder already in the disk cache, 1–2 runs per row. Nautilus drew without the GPU (`GSK_RENDERER=cairo`), blood-fm through Vulkan. Expect different numbers on a real desktop. The stacks were taken without debug symbols, so the last point is an explanation that fits the data, not a proof.
 
-blood-fm строит только те строки, что видны на экране, и превью тоже делает только для них.
+blood-fm builds only the rows on screen, and makes previews only for those.
 
-## Что умеет
+## Features
 
-- Список и плитка, превью фото, видео и PDF.
-- Копирование, перемещение и вставка файлов, в том числе между программами. Работает в фоне, с прогрессом и отменой.
-- Перетаскивание внутри окна и в другие программы, выделение рамкой, `Ctrl` и `Shift`.
-- Новая папка, переименование, корзина, меню по правой кнопке.
-- Поиск по текущей папке, сортировка, где `файл 2` идёт раньше `файл 10`.
+- List and tiles, with previews of photos, videos and PDFs.
+- Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
+- Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
+- New folder, rename, trash, right-click menu.
+- Search in the current folder, and sorting that puts `file 2` before `file 10`.
+- English and Russian interface, chosen by the system language.
 
-| Клавиши | Действие |
+| Keys | Action |
 |---|---|
-| `Ctrl+1` / `Ctrl+2` | список / плитка |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | копировать / вырезать / вставить |
-| `Ctrl+A`, `Esc` | выделить всё, снять выделение |
-| `F2`, `Delete` | переименовать, в корзину |
-| `Ctrl+Shift+N` | новая папка |
-| `Ctrl+H`, `F5` | скрытые файлы, обновить |
-| `Alt+←` / `Alt+→` / `Alt+↑` | назад / вперёд / вверх |
+| `Ctrl+1` / `Ctrl+2` | list / tiles |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
+| `Ctrl+A`, `Esc` | select all, select nothing |
+| `F2`, `Delete` | rename, move to trash |
+| `Ctrl+Shift+N` | new folder |
+| `Ctrl+H`, `F5` | hidden files, refresh |
+| `Alt+←` / `Alt+→` / `Alt+↑` | back / forward / up |
 
-## Сборка
+## Build
 
-Проверено только на Ubuntu 24.04 с X11 и Blood 0.0.20. Язык меняется быстро, другая версия может не собрать проект.
+Tested only on Ubuntu 24.04 with X11 and Blood 0.0.20. The language changes quickly, so another version may not build this.
 
-1. Поставь [Blood](https://github.com/anomalyco/blood#readme) 0.0.20.
-2. Поставь пакеты:
+1. Install [Blood](https://github.com/anomalyco/blood#readme) 0.0.20.
+2. Install the packages:
    ```sh
    sudo apt install clang-19 lld-19 libwayland-dev libxcb1-dev libxkbcommon-dev \
      libfreetype-dev libharfbuzz-dev libfontconfig1-dev libvulkan1
    ```
-3. Положи [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 в `/usr/local` (`include` и `lib`).
-4. Собери и установи:
+3. Put [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 in `/usr/local` (`include` and `lib`).
+4. Build and install:
    ```sh
    BLOOD_CC=clang-19 blood build fm.app.main -o build/fm
    ./install.sh
    ```
 
-Если процессор без AVX2, добавь `BLOOD_CPU=generic` перед командами `blood`.
+On a CPU without AVX2, put `BLOOD_CPU=generic` before the `blood` commands.
 
-Для превью нужны `gdk-pixbuf-thumbnailer`, `ffmpeg` (видео) и `evince-thumbnailer` (PDF). Без них вместо картинок будут значки.
+Previews need `gdk-pixbuf-thumbnailer`, `ffmpeg` (video) and `evince-thumbnailer` (PDF). Without them you get icons.
 
-Тесты: `blood test fm app`.
+Tests: `blood test fm app`.
 
-## Чего пока нет
+## Not there yet
 
-- Wayland: буфер обмена и перетаскивание файлов сделаны только для X11.
-- Кэш превью `~/.cache/blood-fm` сам не чистится.
-- Нет превью для docx и архивов.
-- Папка читается в основном потоке, поэтому на медленном сетевом диске окно может подвиснуть.
+- Wayland: the file clipboard and drag and drop work only on X11.
+- The preview cache, `~/.cache/blood-fm`, is never cleaned up.
+- No previews for docx files and archives.
+- Folders are read on the main thread, so a slow network disk can freeze the window.
 
-## Устройство
+## Layout
 
-- `fm/` — ядро без интерфейса: чтение папок, сортировка, копирование.
-- `app/` — окно программы.
-- `pkg/` — библиотеки `ui`, `image` и `abi` из репозитория Blood. В `ui` я добавил буфер обмена для файлов, перетаскивание и правую кнопку мыши; эти места помечены `fm:`.
+- `fm/`: the core without a UI: reading folders, sorting, copying.
+- `app/`: the window.
+- `pkg/`: the `ui`, `image` and `abi` libraries from the Blood repository. I added a file clipboard, drag and drop and the right mouse button to `ui`; those places are marked `fm:`.
 
-## Лицензия
+## License
 
-Код в `pkg/` взят из Blood, © 2026 Anomaly, MIT: [pkg/LICENSE-blood](pkg/LICENSE-blood) и [pkg/THIRD-PARTY-NOTICES.md](pkg/THIRD-PARTY-NOTICES.md).
+The code in `pkg/` comes from Blood, © 2026 Anomaly, MIT: [pkg/LICENSE-blood](pkg/LICENSE-blood) and [pkg/THIRD-PARTY-NOTICES.md](pkg/THIRD-PARTY-NOTICES.md).

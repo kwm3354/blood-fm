@@ -1,6 +1,15 @@
 /// Starting the program and opening files in their default programs.
 namespace fm.app
 
+/// The system's language, which the processes this program starts inherit.
+priv fn language() -> fm.Lang needs { std.sys.Env } {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let name = std.sys.Env.var(key) ?? ""
+        if !name.is_empty() { return fm.lang_of(name) }
+    }
+    .En
+}
+
 /// `setsid -f` returns at once, so a slow program never freezes the window.
 priv fn launch(path: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("setsid")
@@ -64,14 +73,14 @@ priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 /// The other half of `start_job`: does the copying and leaves.
-priv fn work(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn work(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let text = std.sys.Fs.read_text(std.path.join(dir, "job")) ?? ""
     let files = parse_file_list(text)
     // The first address is the folder to paste into.
     if files.paths.len() < 2 { return 1 }
     let spec = fm.JobSpec { paths: [], into: files.paths[0].clone(), moving: files.cutting }
     for i in 1..files.paths.len() { spec.paths.push(files.paths[i].clone()) }
-    let job = fm.Job { dir: dir.clone() }
+    let job = fm.Job { dir: dir.clone(), lang: language() }
     job.seen.pid = std.sys.Process.pid().to_u64()
     fm.run_job(spec, mut job)
     0
@@ -136,8 +145,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     if args.len() == 2 && args[0] == "--hold" { return provide { ui.WindowHost } { hold(args[1]) } }
     let start = if args.len() > 0 { args[0].clone() } else { std.sys.Env.var("HOME") ?? "/" }
     let a = App.new(std.sys.Fs.resolve(start) ?? start.clone())
+    a.lang = language()
     a.home = std.sys.Env.var("HOME") ?? "/"
-    a.places = load_places(a.home)
+    a.places = load_places(a.home, a.lang)
     a.area = area_of(ui.Size { w: 1080.0, h: 700.0 })
     let settings = std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(a.home, ".config"), "blood-fm")
     a.grid = (std.sys.Fs.read_text(std.path.join(settings, "view")) ?? "").trim() == "tiles"
@@ -151,7 +161,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     let called: Vec<u64> = Vec.filled(THUMB_WORKERS, 0)
     let want = ""
     provide { ui.WindowHost } {
-        let code = ui.app.run("Файлы", 1080.0, 700.0, move a, draw) { mut a, move msg, mut cmds =>
+        let title = a.lang.say("Файлы", "Files")
+        let code = ui.app.run(title, 1080.0, 700.0, move a, draw) { mut a, move msg, mut cmds =>
             if msg is .Paste && a.shared {
                 let files = parse_file_list(get_files())
                 a.cutting = files.cutting
@@ -170,7 +181,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
             update(mut a, move msg)
             if a.start is .Some(spec) {
                 serial += 1
-                if start_job(spec, serial) is .Some(job) { a.jobs.push(move job) } else { a.status = "Не удалось начать копирование" }
+                if start_job(spec, serial) is .Some(job) { a.jobs.push(move job) } else { a.status = a.lang.say("Не удалось начать копирование", "Couldn't start copying") }
                 a.start = .None
             }
             if a.carry_out {
@@ -207,10 +218,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 let ok = trash(a.trash)
                 a.trash = []
                 a.load()
-                a.status = if ok { "Перемещено в корзину" } else { "Не удалось переместить в корзину" }
+                a.status = if ok { a.lang.say("Перемещено в корзину", "Moved to trash") } else { a.lang.say("Не удалось переместить в корзину", "Couldn't move to trash") }
             }
             if a.launch is .Some(path) {
-                if !launch(path) { a.status = "Не удалось открыть: $path" }
+                if !launch(path) { a.status = a.lang.say("Не удалось открыть: $path", "Couldn't open: $path") }
                 a.launch = .None
             }
         }

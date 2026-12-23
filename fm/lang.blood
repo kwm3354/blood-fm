@@ -1,0 +1,12 @@
+/// The language of the texts people see. Both versions stand side by side where they are used.
+namespace fm
+
+@derive(Copy, Eq)
+pub enum Lang { Ru, En }
+
+pub fn Lang.say(l: Lang, ru: str, en: str) -> str { if l == Lang.Ru { ru.clone() } else { en.clone() } }
+
+/// From a locale name such as `ru_RU.UTF-8`. Everything but Russian is English.
+pub fn lang_of(locale: str) -> Lang {
+    if locale == "ru" || locale.starts_with("ru_") || locale.starts_with("ru.") { .Ru } else { .En }
+}

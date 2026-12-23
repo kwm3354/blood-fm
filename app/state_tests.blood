@@ -151,9 +151,9 @@ test "arrows keep the selection on screen" {
 }
 
 test "sizes read well" {
-    assert human_size(0) == "0 Б"
-    assert human_size(1536) == "1.5 КБ"
-    assert human_size(5368709120) == "5.0 ГБ"
+    assert human_size(0, .Ru) == "0 Б"
+    assert human_size(1536, .Ru) == "1.5 КБ"
+    assert human_size(5368709120, .Ru) == "5.0 ГБ"
 }
 
 test "a new folder appears selected, and a taken name is refused" {
@@ -189,9 +189,9 @@ test "renaming never replaces another file" {
 }
 
 test "names that would leave the folder are refused" {
-    assert !name_problem("../x").is_empty()
-    assert !name_problem("..").is_empty() && !name_problem("").is_empty()
-    assert name_problem("Мои файлы").is_empty()
+    assert !name_problem("../x", .Ru).is_empty()
+    assert !name_problem("..", .Ru).is_empty() && !name_problem("", .Ru).is_empty()
+    assert name_problem("Мои файлы", .Ru).is_empty()
 }
 
 test "a right click selects the file and any choice closes the menu" {
@@ -201,5 +201,20 @@ test "a right click selects the file and any choice closes the menu" {
         assert a.menu is .Some(m) && m.on_file
         update(mut a, .Copy)
         assert a.menu is .None && a.clip.len() == 1
+    }
+}
+
+test "an English system gets English texts" {
+    assert fm.lang_of("ru_RU.UTF-8") == fm.Lang.Ru && fm.lang_of("en_US.UTF-8") == fm.Lang.En
+    assert fm.lang_of("C") == fm.Lang.En && fm.lang_of("run_XX") == fm.Lang.En
+    assert human_size(1536, .En) == "1.5 KB"
+    assert human_date(0, 0, .En) == "1 Jan 1970, 00:00"
+    assert name_problem("", .En) == "Enter a name"
+    assert crumbs("/home/me", "/home/me", 9, .En)[0].name == "Home"
+    provide { std.sys.MemFs } {
+        let a = App.new("/")
+        a.lang = .En
+        update(mut a, .Paste)
+        assert a.status == "No files on the clipboard"
     }
 }

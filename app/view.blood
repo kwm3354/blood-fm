@@ -85,7 +85,7 @@ priv fn sidebar(a: App, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.xy(10.0, 14.0) })
     let title = v.style(ui.Style { pad: ui.Insets.xy(10.0, 4.0), ..text_style(11.0, ui.FACE_SEMIBOLD, k.muted) })
     v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 2.0, style: side }) { mut v =>
-        v.text("title", "МЕСТА", title)
+        v.text("title", a.lang.say("МЕСТА", "PLACES"), title)
         for i in 0..a.places.len() {
             let here = a.places[i].path == a.hist.current
             let aimed = a.carry is .Some(c) && c.onto == Onto.Place(i)
@@ -105,7 +105,7 @@ priv fn sidebar(a: App, mut v: ui.View<Msg>) {
 }
 
 /// Four squares for tiles, three lines for a list: what a click switches to.
-priv fn view_switch(grid: bool, lit: ui.Color, mut v: ui.View<Msg>) {
+priv fn view_switch(grid: bool, lang: fm.Lang, lit: ui.Color, mut v: ui.View<Msg>) {
     let k = ink()
     let area = area_of(v.vp())
     let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 7.0, bg: .Some(k.bg), hover_bg: .Some(lit) })
@@ -125,7 +125,7 @@ priv fn view_switch(grid: bool, lit: ui.Color, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.text("label", if grid { "Список" } else { "Плитка" }, label)
+        v.text("label", if grid { lang.say("Список", "List") } else { lang.say("Плитка", "Tiles") }, label)
     }
 }
 
@@ -142,7 +142,7 @@ priv fn toolbar(a: App, mut v: ui.View<Msg>) {
         v.button_box("back", "‹", .Fixed(32.0), .Fixed(32.0), btn, .Back)
         v.button_box("forward", "›", .Fixed(32.0), .Fixed(32.0), btn, .Forward)
         v.button_box("up", "↑", .Fixed(32.0), .Fixed(32.0), btn, .Up)
-        let path = crumbs(a.hist.current, a.home, 4)
+        let path = crumbs(a.hist.current, a.home, 4, a.lang)
         v.row("path", ui.Box { align: .Center, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             for i in 0..path.len() {
                 v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
@@ -151,10 +151,10 @@ priv fn toolbar(a: App, mut v: ui.View<Msg>) {
                 }
             }
         }
-        view_switch(a.grid, lit, mut v)
+        view_switch(a.grid, a.lang, lit, mut v)
         v.button_box("new", "+", .Fixed(32.0), .Fixed(32.0), btn, .NewFolder)
         v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
-        v.field("filter", "Найти в папке", a.filter, ui.FieldSpec { w: .Fixed(210.0), style: field }) { move s => .Filter(move s) }
+        v.field("filter", a.lang.say("Найти в папке", "Find in folder"), a.filter, ui.FieldSpec { w: .Fixed(210.0), style: field }) { move s => .Filter(move s) }
     }
 }
 
@@ -177,16 +177,17 @@ priv fn column(id: str, label: str, key: fm.SortKey, w: ui.Sizing, align: ui.Tex
 priv fn columns(a: App, mut v: ui.View<Msg>) {
     let head = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
     v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 12.0, style: head }) { mut v =>
-        column("name", "Имя", .Name, .Fill, .Left, a.opts, mut v)
-        column("size", "Размер", .Size, .Fixed(SIZE_W), .Right, a.opts, mut v)
-        column("date", "Изменён", .Modified, .Fixed(DATE_W), .Right, a.opts, mut v)
+        column("name", a.lang.say("Имя", "Name"), .Name, .Fill, .Left, a.opts, mut v)
+        column("size", a.lang.say("Размер", "Size"), .Size, .Fixed(SIZE_W), .Right, a.opts, mut v)
+        column("date", a.lang.say("Изменён", "Modified"), .Modified, .Fixed(DATE_W), .Right, a.opts, mut v)
     }
     v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink().line) }) })
 }
 
 /// `24 дек 2026, 00:35`
-pub fn human_date(ns: i64, zone: i64) -> str {
-    let months: [str; 12] = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+pub fn human_date(ns: i64, zone: i64, lang: fm.Lang) -> str {
+    let months: [str; 12] = if lang == fm.Lang.Ru { ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"] }
+        else { ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] }
     let d = std.time.at_offset(std.time.Timestamp { ns }, zone)
     let m = std.num.parse_u64(std.time.format_civil(d, "%m")) ?? 1
     "${std.time.format_civil(d, "%e").trim()} ${months[m - 1]} ${std.time.format_civil(d, "%Y, %H:%M")}"
@@ -273,8 +274,8 @@ priv fn file_row(a: App, r: u64, area: Area, mut v: ui.View<Msg>) {
             else if !preview(a, e, PIC_W, PIC_H, mut v) { file_icon(type_color(file_type(e.name)), 1.0, mut v) }
         }
         v.text_box("name", e.name, .Fill, .Hug, name)
-        v.text_box("size", if is_dir { "—" } else { human_size(e.size) }, .Fixed(SIZE_W), .Hug, dim)
-        v.text_box("date", human_date(e.modified_ns, a.zone), .Fixed(DATE_W), .Hug, dim)
+        v.text_box("size", if is_dir { "—" } else { human_size(e.size, a.lang) }, .Fixed(SIZE_W), .Hug, dim)
+        v.text_box("date", human_date(e.modified_ns, a.zone, a.lang), .Fixed(DATE_W), .Hug, dim)
     }
     mouse(.Some(r), a.press is .Some(_), area, mut v)
 }
@@ -293,7 +294,7 @@ priv fn file_list(a: App, mut v: ui.View<Msg>) {
         if n == 0 {
             let note = v.style(ui.Style { text_align: .Some(.Center), ..text_style(14.0, 0, ink().muted) })
             v.spacer("gap", .Fill, .Fixed(area.h * 0.4))
-            v.text_box("empty", if a.filter.is_empty() { "Здесь пусто" } else { "Ничего не найдено" }, .Fill, .Hug, note)
+            v.text_box("empty", if a.filter.is_empty() { a.lang.say("Здесь пусто", "Nothing here") } else { a.lang.say("Ничего не найдено", "Nothing found") }, .Fill, .Hug, note)
         } else if a.grid {
             v.list("tiles", ui.Box { h: .Fixed(area.h) }, at) { mut v =>
                 for line in first..last {
@@ -334,7 +335,7 @@ priv fn pointer_layer(a: App, mut v: ui.View<Msg>) {
         let at = v.style(ui.Style { pad: ui.Insets { left: std.num.min(c.x + 14.0, vp.w - 190.0), top: std.num.min(c.y + 10.0, vp.h - 40.0), right: 0.0, bottom: 0.0 } })
         let tag = v.style(ui.Style { overlay: true, pad: ui.Insets.xy(10.0, 0.0), radius: 7.0, bg: .Some(k.accent) })
         let text = v.style(text_style(12.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0)))
-        let label = if a.picked == 1 { two_lines(std.path.file_name(a.selected_path() ?? "") ?? "", 10) } else { ("Выбрано: ${a.picked}", "") }
+        let label = if a.picked == 1 { two_lines(std.path.file_name(a.selected_path() ?? "") ?? "", 10) } else { (a.lang.say("Выбрано: ${a.picked}", "Selected: ${a.picked}"), "") }
         v.col("carry", ui.Box { h: .Fill, style: at }) { mut v =>
             v.row("tag", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: tag }) { mut v => v.text("label", "${label.0}${label.1}", text) }
         }
@@ -413,16 +414,16 @@ priv fn context_menu(a: App, m: Menu, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .Dismiss)
         v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), style: panel }) { mut v =>
             if m.on_file {
-                if !m.many { menu_item("open", "Открыть", "Enter", true, .OpenSelected, mut v) }
-                menu_item("copy", "Копировать", "Ctrl+C", true, .Copy, mut v)
-                menu_item("cut", "Вырезать", "Ctrl+X", true, .Cut, mut v)
-                if !m.many { menu_item("rename", "Переименовать", "F2", true, .Rename, mut v) }
-                menu_item("trash", "В корзину", "Delete", true, .Trash, mut v)
+                if !m.many { menu_item("open", a.lang.say("Открыть", "Open"), "Enter", true, .OpenSelected, mut v) }
+                menu_item("copy", a.lang.say("Копировать", "Copy"), "Ctrl+C", true, .Copy, mut v)
+                menu_item("cut", a.lang.say("Вырезать", "Cut"), "Ctrl+X", true, .Cut, mut v)
+                if !m.many { menu_item("rename", a.lang.say("Переименовать", "Rename"), "F2", true, .Rename, mut v) }
+                menu_item("trash", a.lang.say("В корзину", "Move to trash"), "Delete", true, .Trash, mut v)
             } else {
-                menu_item("new", "Новая папка", "Ctrl+Shift+N", true, .NewFolder, mut v)
-                menu_item("paste", "Вставить", "Ctrl+V", true, .Paste, mut v)
-                menu_item("hidden", if a.opts.show_hidden { "Спрятать скрытые" } else { "Показать скрытые" }, "Ctrl+H", true, .ToggleHidden, mut v)
-                menu_item("refresh", "Обновить", "F5", true, .Refresh, mut v)
+                menu_item("new", a.lang.say("Новая папка", "New folder"), "Ctrl+Shift+N", true, .NewFolder, mut v)
+                menu_item("paste", a.lang.say("Вставить", "Paste"), "Ctrl+V", true, .Paste, mut v)
+                menu_item("hidden", if a.opts.show_hidden { a.lang.say("Спрятать скрытые", "Hide hidden files") } else { a.lang.say("Показать скрытые", "Show hidden files") }, "Ctrl+H", true, .ToggleHidden, mut v)
+                menu_item("refresh", a.lang.say("Обновить", "Refresh"), "F5", true, .Refresh, mut v)
             }
         }
     }
@@ -445,7 +446,7 @@ priv fn prompt_button(key: str, label: str, box: ui.StyleId, text: ui.StyleId, m
     }
 }
 
-priv fn name_prompt(p: Prompt, mut v: ui.View<Msg>) {
+priv fn name_prompt(p: Prompt, lang: fm.Lang, mut v: ui.View<Msg>) {
     let k = ink()
     let panel = ui.Color.from_rgb(0x26292f, 1.0)
     let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
@@ -462,19 +463,19 @@ priv fn name_prompt(p: Prompt, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .Dismiss)
         v.key(.Enter, ui.Mods {}, .SubmitName)
         v.col("card", ui.Box { w: .Fixed(380.0), gap: 12.0, style: card }) { mut v =>
-            v.text("title", if renaming { "Переименовать" } else { "Новая папка" }, title)
-            v.field("name", "Имя", p.text, ui.FieldSpec { style: field }) { move s => .Name(move s) }
+            v.text("title", if renaming { lang.say("Переименовать", "Rename") } else { lang.say("Новая папка", "New folder") }, title)
+            v.field("name", lang.say("Имя", "Name"), p.text, ui.FieldSpec { style: field }) { move s => .Name(move s) }
             if !p.error.is_empty() { v.text("error", p.error, bad) }
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-                prompt_button("cancel", "Отмена", plain, plain_text, .Dismiss, mut v)
-                prompt_button("ok", if renaming { "Готово" } else { "Создать" }, main, main_text, .SubmitName, mut v)
+                prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
+                prompt_button("ok", if renaming { lang.say("Готово", "Done") } else { lang.say("Создать", "Create") }, main, main_text, .SubmitName, mut v)
             }
         }
     }
 }
 
 /// What the running jobs are doing, in one line.
-pub fn jobs_text(jobs: Vec<Running>) -> str {
+pub fn jobs_text(jobs: Vec<Running>, lang: fm.Lang) -> str {
     let done: u64 = 0
     let total: u64 = 0
     let copying = false
@@ -484,11 +485,11 @@ pub fn jobs_text(jobs: Vec<Running>) -> str {
         if !job.moving { copying = true }
     }
     // A move to another disk reads everything twice, so bytes would confuse; a share doesn't.
-    if !copying && total > 0 { return "Перемещаю и сверяю: ${(jobs_share(jobs) * 100.0).to_u64()}%" }
+    if !copying && total > 0 { return lang.say("Перемещаю и сверяю: ${(jobs_share(jobs) * 100.0).to_u64()}%", "Moving and checking: ${(jobs_share(jobs) * 100.0).to_u64()}%") }
     let name = jobs[jobs.len() - 1].seen.name.clone()
-    if !copying { return "Перемещаю…" }
-    if done == 0 { return "Готовлюсь копировать…" }
-    "Копирую: ${human_size(done)} из ${human_size(total)}  ·  $name"
+    if !copying { return lang.say("Перемещаю…", "Moving…") }
+    if done == 0 { return lang.say("Готовлюсь копировать…", "Getting ready to copy…") }
+    lang.say("Копирую: ${human_size(done, lang)} из ${human_size(total, lang)}  ·  $name", "Copying: ${human_size(done, lang)} of ${human_size(total, lang)}  ·  $name")
 }
 
 /// How much of the running jobs is done, from 0 to 1.
@@ -512,21 +513,21 @@ priv fn footer(a: App, mut v: ui.View<Msg>) {
     v.row("foot", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 12.0, style: foot }) { mut v =>
         if a.jobs.is_empty() {
             let line = if !a.status.is_empty() { a.status.clone() }
-                else if a.picked > 1 { "Выбрано: ${a.picked}, файлы занимают ${human_size(a.picked_size())}" }
-                else { "Объектов: ${a.rows.len()}" }
+                else if a.picked > 1 { a.lang.say("Выбрано: ${a.picked}, файлы занимают ${human_size(a.picked_size(), a.lang)}", "Selected: ${a.picked}, files take ${human_size(a.picked_size(), a.lang)}") }
+                else { a.lang.say("Объектов: ${a.rows.len()}", "Items: ${a.rows.len()}") }
             v.text_box("status", line, .Fill, .Hug, dim)
         } else {
             let track = v.style(ui.Style { bg: .Some(k.line), radius: 3.0 })
             let bar = v.style(ui.Style { bg: .Some(k.accent), radius: 3.0 })
             let stop = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(ui.Color.over_srgb(k.bg, k.text, 0.09)) })
             let label = v.style(text_style(12.0, 0, k.text))
-            v.text_box("status", jobs_text(a.jobs), .Fill, .Hug, dim)
+            v.text_box("status", jobs_text(a.jobs, a.lang), .Fill, .Hug, dim)
             v.row("track", ui.Box { w: .Fixed(TRACK_W), h: .Fixed(6.0), style: track }) { mut v =>
                 v.rect("bar", ui.Box { w: .Fixed(TRACK_W * jobs_share(a.jobs)), h: .Fixed(6.0), style: bar })
             }
             v.row("stop", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: stop }) { mut v =>
                 v.on_click(.CancelJobs)
-                v.text("label", "Отменить", label)
+                v.text("label", a.lang.say("Отменить", "Cancel"), label)
             }
         }
     }
@@ -547,7 +548,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         }
         pointer_layer(a, mut v)
         // The prompt keeps the keyboard to itself, so Ctrl+C there copies text.
-        if a.prompt is .Some(p) { name_prompt(p, mut v) }
+        if a.prompt is .Some(p) { name_prompt(p, a.lang, mut v) }
         else if a.menu is .Some(m) { context_menu(a, m, mut v) }
         else { shortcuts(a, mut v) }
     }

@@ -21,27 +21,27 @@ pub fn parse_user_dirs(text: str, home: str) -> Vec<Place> {
 }
 
 /// Home, the user's standard folders that exist, and the whole disk.
-pub fn load_places(home: str) -> Vec<Place> needs { std.sys.Fs } {
-    let out: Vec<Place> = [Place { name: "Домашняя папка", path: home.clone() }]
+pub fn load_places(home: str, lang: fm.Lang) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = [Place { name: lang.say("Домашняя папка", "Home"), path: home.clone() }]
     let text = std.sys.Fs.read_text(std.path.join(home, ".config/user-dirs.dirs")) ?? ""
     for p in parse_user_dirs(text, home) {
         if std.sys.Fs.exists(p.path) ?? false { out.push(Place { name: p.name.clone(), path: p.path.clone() }) }
     }
-    out.push(Place { name: "Весь диск", path: "/" })
+    out.push(Place { name: lang.say("Весь диск", "Whole disk"), path: "/" })
     move out
 }
 
 /// Each step from the root (or home) to `path`. Only the last `most` are kept.
-pub fn crumbs(path: str, home: str, most: u64) -> Vec<Place> {
+pub fn crumbs(path: str, home: str, most: u64, lang: fm.Lang) -> Vec<Place> {
     let out: Vec<Place> = []
     let at = path.clone()
     loop {
         if at == home {
-            out.push(Place { name: "Домашняя папка", path: at.clone() })
+            out.push(Place { name: lang.say("Домашняя папка", "Home"), path: at.clone() })
             break
         }
         let .Some(up) = std.path.parent_view(at) else {
-            out.push(Place { name: "Диск", path: "/" })
+            out.push(Place { name: lang.say("Диск", "Disk"), path: "/" })
             break
         }
         let next = up.to_owned()

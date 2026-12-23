@@ -9,15 +9,15 @@ test "standard folders come from the user's settings" {
 }
 
 test "the path starts at home when inside it, at the disk otherwise" {
-    let c = crumbs("/home/me/a/b", "/home/me", 9)
+    let c = crumbs("/home/me/a/b", "/home/me", 9, .Ru)
     assert c.len() == 3 && c[0].path == "/home/me" && c[2].name == "b"
-    let d = crumbs("/usr/lib", "/home/me", 9)
+    let d = crumbs("/usr/lib", "/home/me", 9, .Ru)
     assert d.len() == 3 && d[0].path == "/" && d[1].path == "/usr"
-    assert crumbs("/", "/home/me", 9).len() == 1
+    assert crumbs("/", "/home/me", 9, .Ru).len() == 1
 }
 
 test "a long path keeps its end" {
-    let c = crumbs("/a/b/c/d/e", "/home/me", 3)
+    let c = crumbs("/a/b/c/d/e", "/home/me", 3, .Ru)
     assert c.len() == 3 && c[2].name == "e" && c[0].name == "c"
 }
 

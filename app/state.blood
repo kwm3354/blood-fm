@@ -95,6 +95,7 @@ pub struct Incoming { pub paths: Vec<str>, pub x: f32, pub y: f32 }
 pub struct App {
     pub hist: fm.History
     pub home: str = ""
+    pub lang: fm.Lang = .Ru
     pub places: Vec<Place> = []
     pub entries: Vec<fm.Entry> = []
     /// Indexes into `entries`, filtered and sorted.
@@ -192,7 +193,7 @@ pub fn App.load(mut a: App) needs { std.sys.Fs } {
     a.status = ""
     a.entries = try { fm.read_dir(a.hist.current)? } catch {
         std.sys.IoError { kind, .. } => {
-            a.status = "Не удалось открыть папку: ${kind.message()}"
+            a.status = a.lang.say("Не удалось открыть папку: ${kind.message()}", "Can't open the folder: ${kind.message()}")
             []
         }
     }
@@ -289,8 +290,8 @@ priv fn reveal(mut a: App, row: u64) {
 priv fn take(mut a: App, cutting: bool) {
     let paths = a.picked_paths()
     if paths.is_empty() { return }
-    let what = if paths.len() == 1 { paths[0].clone() } else { "файлов и папок: ${paths.len()}" }
-    a.status = if cutting { "Вырезано: $what" } else { "Скопировано: $what" }
+    let what = if paths.len() == 1 { paths[0].clone() } else { a.lang.say("файлов и папок: ${paths.len()}", "${paths.len()} items") }
+    a.status = if cutting { a.lang.say("Вырезано: $what", "Cut: $what") } else { a.lang.say("Скопировано: $what", "Copied: $what") }
     a.clip = move paths
     a.cutting = cutting
     a.clip_out = .Some(file_list_text(a.clip, cutting))
@@ -299,7 +300,7 @@ priv fn take(mut a: App, cutting: bool) {
 /// Hands the clipboard's files to a new job; a cut list can be pasted once.
 priv fn paste(mut a: App) {
     if a.clip.is_empty() {
-        a.status = "В буфере обмена нет файлов"
+        a.status = a.lang.say("В буфере обмена нет файлов", "No files on the clipboard")
         return
     }
     a.status = ""
@@ -404,12 +405,12 @@ priv fn press(mut a: App, x: f32, y: f32, row: Option<u64>, extend: bool, toggle
     a.press = .Some(p)
 }
 
-priv fn job_result(p: fm.Progress, moving: bool) -> str {
+priv fn job_result(p: fm.Progress, moving: bool, lang: fm.Lang) -> str {
     match p.phase {
-        .Canceled => if moving { "Отменено" } else { "Отменено. Уже скопированное осталось на месте" }
-        .Failed => if p.items > 0 { "Вставлено: ${p.items}. Ошибка: ${p.trouble}" } else { "Не вставлено: ${p.trouble}" }
+        .Canceled => if moving { lang.say("Отменено", "Canceled") } else { lang.say("Отменено. Уже скопированное осталось на месте", "Canceled. What was already copied stays") }
+        .Failed => if p.items > 0 { lang.say("Вставлено: ${p.items}. Ошибка: ${p.trouble}", "Pasted: ${p.items}. Error: ${p.trouble}") } else { lang.say("Не вставлено: ${p.trouble}", "Not pasted: ${p.trouble}") }
         // Nothing done means the files were cut and pasted into the folder they are in.
-        _ => if p.items > 0 { "Вставлено: ${p.items}" } else { "Файлы уже здесь" }
+        _ => if p.items > 0 { lang.say("Вставлено: ${p.items}", "Pasted: ${p.items}") } else { lang.say("Файлы уже здесь", "The files are already here") }
     }
 }
 
@@ -423,13 +424,13 @@ priv fn poll(mut a: App) needs { std.sys.Fs } {
         // Give a process ten seconds to start, and its last report a moment to land.
         if job.seen.phase == fm.Phase.Running && job.silent > (if job.seen.pid == 0 { 100 } else { 3 }) {
             job.seen.phase = .Failed
-            job.seen.trouble = "копирование прервалось"
+            job.seen.trouble = a.lang.say("копирование прервалось", "copying was interrupted")
         }
         if job.seen.phase == fm.Phase.Running {
             left.push(move job)
             continue
         }
-        a.status = job_result(job.seen, job.moving)
+        a.status = job_result(job.seen, job.moving, a.lang)
         for name in ["job", "progress", "cancel"] { let _ = try std.sys.Fs.remove(std.path.join(job.dir, name)) }
         let _ = try std.sys.Fs.remove(job.dir)
         changed = true
@@ -453,34 +454,34 @@ priv fn select_name(mut a: App, name: str) {
 }
 
 /// Why `name` can't be a file name, or empty text.
-pub fn name_problem(name: str) -> str {
-    if name.is_empty() { return "Введите имя" }
-    if name == "." || name == ".." || name.contains("/") { return "Такое имя нельзя использовать" }
+pub fn name_problem(name: str, lang: fm.Lang) -> str {
+    if name.is_empty() { return lang.say("Введите имя", "Enter a name") }
+    if name == "." || name == ".." || name.contains("/") { return lang.say("Такое имя нельзя использовать", "This name can't be used") }
     ""
 }
 
 /// Creates or renames, never replacing something that already has the name.
-priv fn apply_name(dir: str, name: str, renaming: Option<str>) -> str needs { std.sys.Fs } {
+priv fn apply_name(dir: str, name: str, renaming: Option<str>, lang: fm.Lang) -> str needs { std.sys.Fs } {
     let to = std.path.join(dir, name)
     try {
         if renaming is .Some(from) {
             if from == to { return "" }
-            if std.sys.Fs.exists(to)? { return "Это имя уже занято" }
+            if std.sys.Fs.exists(to)? { return lang.say("Это имя уже занято", "This name is taken") }
             std.sys.Fs.rename(from, to)?
         } else {
             std.sys.Fs.create_dir_mode(to, 493)?
         }
         ""
     } catch {
-        std.sys.IoError { kind, .. } => if kind is .Exists { "Это имя уже занято" } else { "Не получилось: ${kind.message()}" }
+        std.sys.IoError { kind, .. } => if kind is .Exists { lang.say("Это имя уже занято", "This name is taken") } else { lang.say("Не получилось: ${kind.message()}", "That didn't work: ${kind.message()}") }
     }
 }
 
 priv fn submit(mut a: App) needs { std.sys.Fs } {
     let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
     let name = p.text.trim()
-    let problem = name_problem(name)
-    if problem.is_empty() { problem = apply_name(a.hist.current, name, p.renaming) }
+    let problem = name_problem(name, a.lang)
+    if problem.is_empty() { problem = apply_name(a.hist.current, name, p.renaming, a.lang) }
     if !problem.is_empty() {
         a.prompt = .Some(Prompt { error: move problem, text: p.text.clone(), renaming: p.renaming.clone() })
         return
@@ -580,7 +581,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .Dismiss => a.prompt = .None
         .NewFolder => {
-            a.prompt = .Some(Prompt { text: "Новая папка" })
+            a.prompt = .Some(Prompt { text: a.lang.say("Новая папка", "New folder") })
             a.focus_prompt = true
         }
         .Rename => {
@@ -626,8 +627,8 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
 }
 
 /// `1536` is `1.5 КБ`.
-pub fn human_size(n: u64) -> str {
-    let units: [str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+pub fn human_size(n: u64, lang: fm.Lang) -> str {
+    let units: [str; 5] = if lang == fm.Lang.Ru { ["Б", "КБ", "МБ", "ГБ", "ТБ"] } else { ["B", "KB", "MB", "GB", "TB"] }
     let unit: u64 = 0
     let whole = n
     let rest: u64 = 0

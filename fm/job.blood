@@ -23,7 +23,7 @@ pub struct Progress {
 }
 
 /// `dir` holds the progress file; empty `dir` reports nowhere.
-pub struct Job { pub dir: str = "", pub seen: Progress = Progress {}, pub last_ns: u64 = 0, pub durable: bool = false }
+pub struct Job { pub dir: str = "", pub seen: Progress = Progress {}, pub lang: Lang = .Ru, pub last_ns: u64 = 0, pub durable: bool = false }
 
 const REPORT_NS: u64 = 100_000_000
 
@@ -74,13 +74,13 @@ priv fn measure(path: str, mut j: Job) needs { std.sys.Fs, std.sys.Clock } fails
     }
 }
 
-pub fn explain(kind: std.sys.IoKind) -> str {
+pub fn explain(kind: std.sys.IoKind, lang: Lang) -> str {
     match kind {
-        .NotFound => "файл не найден"
-        .Denied => "нет прав"
-        .Exists => "имя уже занято"
-        .Other { code } if code == 28 => "на диске нет места"
-        .Other { code } if code == 30 => "диск только для чтения"
+        .NotFound => lang.say("файл не найден", "file not found")
+        .Denied => lang.say("нет прав", "permission denied")
+        .Exists => lang.say("имя уже занято", "the name is taken")
+        .Other { code } if code == 28 => lang.say("на диске нет места", "no space left on the disk")
+        .Other { code } if code == 30 => lang.say("диск только для чтения", "the disk is read-only")
         _ => kind.message()
     }
 }
@@ -100,10 +100,10 @@ pub fn run_job(spec: JobSpec, mut j: Job) needs { std.sys.Fs, std.sys.Clock } {
                 let out = if spec.moving { move_into(path, spec.into, .KeepBoth, mut j)? } else { copy_into(path, spec.into, .KeepBoth, mut j)? }
                 if out == Outcome.Done { j.seen.items += 1 }
             } catch {
-                std.sys.IoError { kind, .. } => j.seen.trouble = "$name: ${explain(kind)}"
-                IntoItself { .. } => j.seen.trouble = "Нельзя вставить папку в саму себя"
-                NotCopyable { .. } => j.seen.trouble = "$name: такой объект нельзя скопировать"
-                NotSame { .. } => j.seen.trouble = "$name: копия не совпала, оригинал не тронут"
+                std.sys.IoError { kind, .. } => j.seen.trouble = "$name: ${explain(kind, j.lang)}"
+                IntoItself { .. } => j.seen.trouble = j.lang.say("Нельзя вставить папку в саму себя", "A folder can't be pasted into itself")
+                NotCopyable { .. } => j.seen.trouble = j.lang.say("$name: такой объект нельзя скопировать", "$name: this kind of file can't be copied")
+                NotSame { .. } => j.seen.trouble = j.lang.say("$name: копия не совпала, оригинал не тронут", "$name: the copy didn't match, the original is untouched")
                 Canceled {} => fail Canceled {}
             }
         }
