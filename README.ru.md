@@ -89,4 +89,6 @@ blood-fm строит только те строки, что видны на э�
 
 ## Лицензия
 
+[MIT](LICENSE).
+
 Код в `pkg/` взят из Blood, © 2026 Anomaly, MIT: [pkg/LICENSE-blood](pkg/LICENSE-blood) и [pkg/THIRD-PARTY-NOTICES.md](pkg/THIRD-PARTY-NOTICES.md).

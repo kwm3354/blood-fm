@@ -89,4 +89,6 @@ Tests: `blood test fm app`.
 
 ## License
 
+[MIT](LICENSE).
+
 The code in `pkg/` comes from Blood, © 2026 Anomaly, MIT: [pkg/LICENSE-blood](pkg/LICENSE-blood) and [pkg/THIRD-PARTY-NOTICES.md](pkg/THIRD-PARTY-NOTICES.md).
