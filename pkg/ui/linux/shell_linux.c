@@ -489,6 +489,26 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
 
+// fm: the keysym a Ctrl or Super chord is matched by. On a non-Latin layout Ctrl+C arrives as
+// Ctrl+Cyrillic_es, so take the key's Latin letter from another layout of the keymap, or from its
+// place on a US keyboard when no layout has one.
+UI_LINUX_INTERNAL xkb_keysym_t chord_keysym(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    if (!s->xkb_st || (xkb_mods(s->xkb_st) & (MOD_PRIMARY | MOD_SUPER)) == 0u) return sym;
+    if (xkb_keysym_to_utf32(sym) < 128u) return sym;
+    struct xkb_keymap *map = xkb_state_get_keymap(s->xkb_st);
+    xkb_layout_index_t n = xkb_keymap_num_layouts_for_key(map, key);
+    for (xkb_layout_index_t i = 0u; i < n; i++) {
+        const xkb_keysym_t *syms = NULL;
+        if (xkb_keymap_key_get_syms_by_level(map, key, i, 0u, &syms) != 1) continue;
+        uint32_t ch = xkb_keysym_to_utf32(syms[0]);
+        if (ch > 32u && ch < 127u) return syms[0];
+    }
+    // Evdev keycodes 24..61: three letter rows, with Enter, Ctrl, Shift between them as spaces.
+    static const char us[] = "qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./";
+    if (key >= 24u && key - 24u < sizeof(us) - 1u && us[key - 24u] != ' ') return (xkb_keysym_t)us[key - 24u];
+    return sym;
+}
+
 // One resolved keysym (with its Unicode scalar for plain text, or 0) as a HostEvent.
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
@@ -523,7 +543,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, chord_keysym(s, key, sym), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
