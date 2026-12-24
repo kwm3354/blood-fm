@@ -80,8 +80,22 @@ struct ClipRect {
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
+// Two binary16 values from one word, by hand: wgpu refuses the builtin on drivers without
+// float16 conversion in shaders, and Mesa's software Vulkan (lavapipe) is one of them.
+fn half1(h: u32) -> f32 {
+    let mag = h & 0x7fffu;
+    let small = f32(mag) * 5.9604644775390625e-8;
+    let bits = (mag << 13u) + select(0x38000000u, 0x70000000u, mag >= 0x7c00u);
+    let v = select(bitcast<f32>(bits), small, mag < 0x400u);
+    return select(v, -v, (h & 0x8000u) != 0u);
+}
+
+fn half2(w: u32) -> vec2<f32> {
+    return vec2<f32>(half1(w & 0xffffu), half1(w >> 16u));
+}
+
 fn f16x4(v: vec2<u32>) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+    return vec4<f32>(half2(v.x), half2(v.y));
 }
 
 fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
@@ -443,13 +457,13 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let px0 = floor(g.pos);
     let frac = g.pos - px0;
     let grow = ceil(frac);
-    let sz = unpack2x16float(g.size);
-    let uvs = unpack2x16float(g.uv_size);
+    let sz = half2(g.size);
+    let uvs = half2(g.uv_size);
     var out: GlyphVOut;
     out.cell = o * sz + o * grow;
     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
     out.pos = to_ndc(out.pt);
-    out.uv = unpack2x16float(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
+    out.uv = half2(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
     out.color = f16x4(g.color);
     out.clip_ix = g.clip_ix;
     out.frac = frac;
