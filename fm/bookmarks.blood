@@ -1,0 +1,82 @@
+/// Bookmarked folders, in the text of the file that GTK programs share: `file:///path label` per line.
+/// Lines not understood here, such as `sftp://` ones, belong to other programs and always stay as they are.
+namespace fm
+
+pub struct Bookmark {
+    pub path: str
+    /// The user's own label, or else the folder's name.
+    pub name: str
+}
+
+priv fn folder_name(path: str) -> str { std.path.file_name(path) ?? "/" }
+
+/// `.None` for a line that isn't a folder on this computer.
+priv fn read_bookmark(raw: str) -> Option<Bookmark> {
+    let line = raw.trim()
+    if !line.starts_with("file:///") { return .None }
+    // Spaces in a path are percent-encoded, so the first real one starts the label.
+    let end = line.find(" ") ?? line.len()
+    let path = ""
+    try { std.enc.push_percent_decode(mut path, line[7..end])? } catch { std.Malformed { .. } => return .None }
+    if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let label = line[end..line.len()].trim()
+    let name = if label.is_empty() { folder_name(path) } else { label.clone() }
+    .Some(Bookmark { path: move path, name: move name })
+}
+
+priv fn is_for(line: str, path: str) -> bool {
+    if read_bookmark(line) is .Some(b) { b.path == path } else { false }
+}
+
+/// A label is left out when it only repeats the folder's name.
+priv fn bookmark_line(path: str, label: str) -> str {
+    let out = "file://"
+    std.enc.push_percent(mut out, path, .Path)
+    let clean = label.replace("\n", " ").replace("\r", " ").trim()
+    if !clean.is_empty() && clean != folder_name(path) { out.push(" ${clean}") }
+    move out
+}
+
+pub fn parse_bookmarks(text: str) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for line in text.split("\n") {
+        if read_bookmark(line) is .Some(b) { out.push(Bookmark { path: b.path.clone(), name: b.name.clone() }) }
+    }
+    move out
+}
+
+/// Adds a folder at the end, unless it is there already.
+pub fn add_bookmark(text: str, path: str) -> str {
+    for line in text.split("\n") { if is_for(line, path) { return text.clone() } }
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    "${text}${gap}${bookmark_line(path, "")}\n"
+}
+
+pub fn remove_bookmark(text: str, path: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if !is_for(line, path) { out.push(line.clone()) } }
+    std.text.join(out, "\n")
+}
+
+/// An empty `label` brings back the folder's name.
+pub fn rename_bookmark(text: str, path: str, label: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(if is_for(line, path) { bookmark_line(path, label) } else { line.clone() }) }
+    std.text.join(out, "\n")
+}
+
+/// Swaps a bookmark with the one shown above or below it. Lines of other programs keep their places.
+pub fn move_bookmark(text: str, path: str, up: bool) -> str {
+    let lines = text.split("\n")
+    let shown: Vec<u64> = []
+    let at: Option<u64> = .None
+    for i in 0..lines.len() {
+        if read_bookmark(lines[i]).is_none() { continue }
+        if at.is_none() && is_for(lines[i], path) { at = .Some(shown.len()) }
+        shown.push(i)
+    }
+    let .Some(k) = at else { return text.clone() }
+    if (up && k == 0) || (!up && k + 1 == shown.len()) { return text.clone() }
+    lines.swap(shown[k], shown[if up { k - 1 } else { k + 1 }])
+    std.text.join(lines, "\n")
+}

@@ -1933,6 +1933,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     }
                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
                         px, py);
+                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 8 || bp->detail == 9)) {
+                    // fm: the mouse's own back and forward buttons act like Alt with an arrow.
+                    ui_linux_push(s, (HostEvent){ .kind = EV_KEY, .mods = MOD_ALT, .a = bp->detail == 8 ? UI_KEY_LEFT : UI_KEY_RIGHT, .t_ns = mono_ns() });
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
                     // the wheel hits the event's logical position with no tick in between.

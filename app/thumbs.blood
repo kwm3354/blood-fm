@@ -37,23 +37,35 @@ pub fn md5_hex(text: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+/// A row whose picture is needed, and whether the large one.
+@derive(Copy)
+priv struct Shown { row: u64, big: bool }
+
+/// The details pane needs a large picture even in a list.
+pub fn App.shown(a: App) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    if a.peek && !a.grid && a.picked == 1 && a.selected is .Some(r) && r < a.rows.len() { out.push(Shown { row: r, big: true }) }
+    let (first, last) = a.on_screen()
+    for r in first..last { out.push(Shown { row: r, big: a.grid }) }
+    move out
+}
+
 /// Lists the pictures on screen that aren't made yet, one `ID-SIZE URI` a line.
 pub fn App.wanted(mut a: App) -> str {
     let out = ""
     a.settling = false
-    let (first, last) = a.on_screen()
-    for r in first..last {
-        let e: view fm.Entry = a.entries[a.rows[r]]
+    for s in a.shown() {
+        let e: view fm.Entry = a.entries[a.rows[s.row]]
         if e.kind == std.sys.FileKind.Dir || !has_preview(e.name) { continue }
         let path = std.path.join(a.hist.current, e.name)
-        let key = thumb_key(path, e.modified_ns, a.grid)
+        let key = thumb_key(path, e.modified_ns, s.big)
         if a.thumbs.lookup(key) is .Some(t) {
             if t.state == ThumbState.Waiting { out.push("${t.id} ${file_uri(path)}\n") }
         } else if a.clock > e.modified_ns && a.clock - e.modified_ns < SETTLE_NS {
             a.settling = true
         } else {
             // The PNG on the disk is the same for both sizes, so its name leaves the size out.
-            let id = "${md5_hex("${e.modified_ns} $path")}-${if a.grid { 256 } else { SMALL }}"
+            let id = "${md5_hex("${e.modified_ns} $path")}-${if s.big { 256 } else { SMALL }}"
             out.push("$id ${file_uri(path)}\n")
             a.thumbs.insert(move key, Thumb { id: move id })
         }
@@ -203,10 +215,9 @@ pub fn thumb_work(dir: str, slot: str, parent: u64) -> u8 needs { std.sys.Fs, st
 priv fn take_thumbs(mut a: App, dir: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
     let waiting = false
     let host = ui.WindowHost.main_host()
-    let (first, last) = a.on_screen()
-    for r in first..last {
-        let e: view fm.Entry = a.entries[a.rows[r]]
-        let key = thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, a.grid)
+    for s in a.shown() {
+        let e: view fm.Entry = a.entries[a.rows[s.row]]
+        let key = thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, s.big)
         let .Some(t) = a.thumbs.lookup(key) else { continue }
         if t.state != ThumbState.Waiting { continue }
         let base = std.path.join(dir, t.id)
@@ -241,10 +252,9 @@ priv fn drop_thumbs(mut a: App) needs { ui.WindowHost } {
     if a.thumbs.len() <= MOST_THUMBS { return }
     let host = ui.WindowHost.main_host()
     let seen: Map<str, bool> = Map.new()
-    let (first, last) = a.on_screen()
-    for r in first..last {
-        let e: view fm.Entry = a.entries[a.rows[r]]
-        seen.insert(thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, a.grid), true)
+    for s in a.shown() {
+        let e: view fm.Entry = a.entries[a.rows[s.row]]
+        seen.insert(thumb_key(std.path.join(a.hist.current, e.name), e.modified_ns, s.big), true)
     }
     let kept: Map<str, Thumb> = Map.new()
     for key in a.thumbs.keys_view() {

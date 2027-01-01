@@ -88,25 +88,25 @@ test "a rectangle from the empty part of a row takes the rows it covers" {
 test "tiles: the row under a point, the arrows and a rectangle agree" {
     provide { std.sys.MemFs } {
         let a = filled(true)?
-        let l = lay(true, VIEW)
-        assert l.cols == 6
-        let x = SIDE_W + 8.0 + l.cell_w * 1.5
-        let y = BAR_H + HEAD_H + TILE_H * 1.5
-        assert (a.row_at(x, y) ?? 99) == 7
+        let l = a.lay()
+        assert l.cols == 4
+        let x = SIDE_W + LIST_PAD + l.cell_w * 1.5
+        let y = a.top() + l.line_h * 1.5
+        assert (a.row_at(x, y) ?? 99) == 5
         update(mut a, .Select(1))
-        update(mut a, .Step { by: 6, view: VIEW, extend: false })
-        assert a.marks[7]
+        update(mut a, .Step { by: 4, view: VIEW, extend: false })
+        assert a.marks[5]
         down(mut a, x, y)
         update(mut a, .DragStop)
         update(mut a, .Press { x: x, y: y, row: .None, extend: false, toggle: false, view: VIEW })
-        update(mut a, .Drag { x: x + l.cell_w, y: y + TILE_H })
-        assert a.picked == 4 && a.marks[7] && a.marks[8] && a.marks[13] && a.marks[14]
+        update(mut a, .Drag { x: x + l.cell_w, y: y + l.line_h })
+        assert a.picked == 4 && a.marks[5] && a.marks[6] && a.marks[9] && a.marks[10]
         // The gap left of a tile starts a rectangle too.
-        let gap = SIDE_W + 8.0 + l.cell_w + 4.0
+        let gap = SIDE_W + LIST_PAD + l.cell_w + 4.0
         down(mut a, gap, y)
         assert a.picked == 0
         update(mut a, .Drag { x: gap + 30.0, y })
-        assert a.picked == 1 && a.marks[7] && a.carry is .None
+        assert a.picked == 1 && a.marks[5] && a.carry is .None
     }
 }
 
@@ -114,16 +114,16 @@ test "previews are asked for only on screen, and scrolling changes which" {
     provide { std.sys.MemFs } {
         let a = filled(true)?
         let first = a.wanted()
-        // Five full lines and the one below, minus the folder.
-        assert first.lines().len() == 35
+        // Three full lines and two below, minus the folder.
+        assert first.lines().len() == 19
         assert first.contains("/h/p1.jpg") && !first.contains("/h/p59.jpg")
         update(mut a, .Scroll { dy: 99999.0, view: VIEW })
         let later = a.wanted()
         assert later.contains("/h/p59.jpg") && !later.contains("/h/p1.jpg")
         update(mut a, .SetGrid { on: false, view: VIEW })
-        // A list shows its own small pictures, also only on screen: 21 rows less the folder.
+        // A list shows its own small pictures, also only on screen: 19 rows less the folder.
         let rows = a.wanted()
-        assert rows.lines().len() == 20 && rows.contains("-52 file:///h/p1.jpg") && !rows.contains("/h/p59.jpg")
+        assert rows.lines().len() == 18 && rows.contains("-52 file:///h/p1.jpg") && !rows.contains("/h/p59.jpg")
     }
 }
 
@@ -141,7 +141,7 @@ test "files dropped from another program are copied where they fell" {
 
 test "long names keep their ending, in letters, not bytes" {
     let (a, b) = two_lines("Очень длинное имя файла с отпуска в горах.jpeg", 10)
-    assert a == "Очень длин" && b.ends_with("x.jpeg") == false && b.ends_with(".jpeg")
+    assert a == "Очень" && b.starts_with("длин") && b.ends_with(".jpeg")
     assert std.text.char_count(b) <= 11
     assert two_lines("a.txt", 10).1.is_empty()
 }
@@ -158,8 +158,8 @@ test "a mouse drag in the real window draws and carries" {
             let a = filled(grid)?
             let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
             let sh = ui.FakeShell {}
-            let y = if grid { BAR_H + HEAD_H + 60.0 } else { name_y(1) }
-            let x: f32 = if grid { SIDE_W + 8.0 + 200.0 } else { 270.0 }
+            let y = if grid { a.top() + 60.0 } else { name_y(1) }
+            let x: f32 = if grid { SIDE_W + LIST_PAD + 300.0 } else { 290.0 }
             for i in 0..3u64 {
                 let ev: ui.Input = if i == 0 { .Down { x, y } } else { .Move { x: x - 20.0 * i.to_f32(), y } }
                 let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
@@ -172,4 +172,34 @@ test "a mouse drag in the real window draws and carries" {
             let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
         }
     }
+}
+
+test "typing over the chosen path or name replaces it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/photo.tar.gz", "x")?
+        let a = App.new("/h")
+        a.area = VIEW
+        a.load()
+        update(mut a, .EditPath)
+        assert a.edit.selected() == "/h"
+        update(mut a, .Dismiss)
+        update(mut a, .Edge { end: false, extend: false })
+        update(mut a, .Rename)
+        assert a.edit.selected() == "photo"
+    }
+}
+
+test "a name cut shorter than its extension is not torn apart" {
+    let name = "Очень длинное название документа.docx"
+    for keep in 4..20u64 {
+        let shown = shorten(name, keep)
+        let ext = whole_ending(shown, ".docx")
+        assert shown.is_char_boundary(shown.len() - ext.len())
+    }
+    assert whole_ending(shorten(name, 4), ".docx").is_empty() && whole_ending(name, ".docx") == ".docx"
+}
+
+test "names keep room in any list a window can have" {
+    for w in 220..1400u64 { assert name_room(w.to_f32()) >= 90.0 }
 }

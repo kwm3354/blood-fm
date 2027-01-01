@@ -1,0 +1,310 @@
+/// Around the files: the sidebar, tabs, the path and buttons, column titles, and the keyboard.
+namespace fm.app
+
+priv fn place_icon(kind: PlaceKind) -> str {
+    match kind {
+        .Home => I_HOME, .Desktop => I_DESKTOP, .Downloads => I_DOWNLOAD, .Documents => I_DOCUMENT, .Pictures => I_PICTURE, .Videos => I_VIDEO
+        .Music => I_MUSIC, .Mark => I_FOLDER, .Disk => I_DISK, .Stick => I_STICK, .Bin => I_TRASH
+    }
+}
+
+/// One place: an icon, its name, and for a disk how full it is.
+priv fn side_item(a: App, k: Ink, i: u64, h: f32, mut v: ui.View<Msg>) {
+    let p: view Place = a.places[i]
+    let here = !p.path.is_empty() && p.path == a.hist.current
+    let aimed = a.carry is .Some(c) && c.onto == Onto.Place(i)
+    let off = p.path.is_empty()
+    let base = if aimed { ui.Color.over_srgb(k.bg, k.accent, 0.5) } else if here { k.pick } else { k.bg }
+    let item = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 7.0, bg: .Some(base), hover_bg: .Some(k.lit(base)) })
+    let font = ui.Font.sized(13.5, if here { ui.FACE_SEMIBOLD } else { 0 })
+    let name = v.style(text_style(13.5, if here { ui.FACE_SEMIBOLD } else { 0 }, if off { k.muted } else { k.text }))
+    let dim = v.style(text_style(12.0, 0, k.muted))
+    let used = h == DISK_H && p.size > 0
+    let note = if used { human_size(p.free, a.lang) } else if off && p.size > 0 { human_size(p.size, a.lang) } else { "" }
+    let note_w = if note.is_empty() { 0.0 } else { v.measure_text(note, ui.Font.sized(12.0, 0)).ceil() + 2.0 }
+    let eject = p.kind == PlaceKind.Stick && !off
+    let room = SIDE_W - 17.0 - 20.0 - 27.0 - (if note.is_empty() { 0.0 } else { note_w + 11.0 }) - (if eject { 35.0 } else { 0.0 })
+    v.row_at("place", i, ui.Box { w: .Fixed(SIDE_W - 17.0), h: .Fixed(h), align: .Center, gap: 11.0, style: item }) { mut v =>
+        v.on_click(.Place(i))
+        icon("icon", place_icon(p.kind), 16.0, if here { k.accent } else if off { k.muted } else { k.mid }, mut v)
+        v.col("middle", ui.Box { w: .Fixed(room), h: .Hug, gap: 5.0 }) { mut v =>
+            v.text("name", fit(p.name, room, font, mut v), name)
+            if used {
+                let share = (1.0 - p.free.to_f64() / p.size.to_f64()).to_f32()
+                v.row("full", ui.Box { w: .Fixed(room), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(k.line), radius: 1.5 }) }) { mut v =>
+                    v.rect("used", ui.Box { w: .Fixed(room * share), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(if share > 0.93 { k.danger } else { k.muted }), radius: 1.5 }) })
+                }
+            }
+        }
+        if !note.is_empty() { v.text_box("note", note, .Fixed(note_w), .Hug, dim) }
+        if eject {
+            v.row("eject", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(base), hover_bg: .Some(k.lit(k.lit(base))) }) }) { mut v =>
+                v.on_click(.Unmount(i))
+                icon("icon", I_EJECT, 14.0, k.mid, mut v)
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } if button == ui.Button.Right => .Send(.PlaceMenu { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, place: i })
+            .Down { button, .. } if button == ui.Button.Middle => .Send(.AsidePlace(i))
+            .Wheel { dy, precise, .. } => .Send(.SideScroll(wheel_step(dy, precise)))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn section_name(s: u8, lang: fm.Lang) -> str { if s == 1 { lang.say("Закладки", "Bookmarks") } else { lang.say("Диски", "Disks") } }
+
+priv fn sidebar(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0, top: SIDE_TOP, bottom: 0.0 } })
+    let title = v.style(text_style(12.0, ui.FACE_MEDIUM, k.muted))
+    let rows = side_rows(a.places)
+    let h = std.num.max(v.vp().h - SIDE_TOP - PLACE_H - 16.0, PLACE_H)
+    let at = ui.ListAt { first: 0, end: rows.len(), anchor: 0, top: -a.side_scroll, sticky: .None, count: rows.len() }
+    v.col("side", ui.Box { w: .Fixed(SIDE_W - 1.0), h: .Fill, style: side }) { mut v =>
+        v.list("places", ui.Box { h: .Fixed(h) }, at) { mut v =>
+            for n in 0..rows.len() {
+                let r = rows[n]
+                if r.place is .Some(i) { side_item(a, k, i, r.h, mut v); continue }
+                v.col_at("title", n, ui.Box { h: .Fixed(r.h), justify: .End, style: v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 5.0 } }) }) { mut v =>
+                    v.text("text", section_name(r.section, a.lang), title)
+                }
+            }
+        }
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        for i in 0..a.places.len() { if a.places[i].kind == PlaceKind.Bin { side_item(a, k, i, PLACE_H, mut v) } }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dy, precise, .. } => .Send(.SideScroll(wheel_step(dy, precise)))
+            _ => .Pass
+        }
+    }
+    v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+}
+
+/// A square button with an icon. `on` is a switch that is on.
+priv fn tool(key: str, shape: str, k: Ink, base: ui.Color, on: bool, dead: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let fill = if on { k.pick } else { base }
+    let box = v.style(ui.Style { radius: 8.0, bg: .Some(fill), hover_bg: .Some(if dead { fill } else { k.lit(fill) }) })
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: box }) { mut v =>
+        if !dead { v.on_click(move msg) }
+        icon("icon", shape, 16.0, if on { k.accent } else if dead { ui.Color.over_srgb(base, k.muted, 0.45) } else { k.mid }, mut v)
+    }
+}
+
+/// What the toolbar button under the pointer does, and its shortcut. Drawn over the files.
+priv fn tool_hint(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let l = a.lang
+    let right = v.vp().w - 12.0 - 17.0
+    let left = SIDE_W + 12.0 + 17.0
+    let all: [(str, str, str, f32); 8] = [
+        ("back", l.say("Назад", "Back"), "Alt+←", left)
+        ("forward", l.say("Вперёд", "Forward"), "Alt+→", left + 37.0)
+        ("up", l.say("На папку выше", "Up a folder"), "Alt+↑", left + 74.0)
+        ("new", l.say("Новая папка", "New folder"), "Ctrl+Shift+N", right - 148.0)
+        ("find", if a.finding { l.say("Закрыть поиск", "Close the search") } else { l.say("Найти", "Find") }, if a.finding { "Esc" } else { "Ctrl+F" }, right - 111.0)
+        ("list", l.say("Список", "List"), "Ctrl+1", right - 74.0)
+        ("tiles", l.say("Плитки", "Tiles"), "Ctrl+2", right - 37.0)
+        ("peek", if a.peek { l.say("Спрятать просмотр", "Hide the preview") } else { l.say("Показать просмотр", "Show the preview") }, l.say("Пробел", "Space"), right)
+    ]
+    let bar = ui.key("window").child("root").child("main").child("bar")
+    for i in 0..8u64 {
+        let (key, label, keys, middle) = all[i]
+        if !v.hover_within(bar.child(key)) { continue }
+        let font = ui.Font.sized(12.5, 0)
+        let w = (v.measure_text(label, font) + v.measure_text(keys, font)).ceil() + 34.0
+        let x = std.num.max(SIDE_W + 6.0, std.num.min(middle - w / 2.0, v.vp().w - w - 8.0))
+        let y = (if a.tabs.len() > 1 { TABS_H } else { 0.0 }) + BAR_H - 3.0
+        let at = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+        let tag = v.style(ui.Style { overlay: true, pad: ui.Insets.xy(11.0, 0.0), radius: 7.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if a.light { 0.12 } else { 0.35 } })
+        v.col("hint", ui.Box { h: .Fill, style: at }) { mut v =>
+            v.row("tag", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 10.0, style: tag }) { mut v =>
+                v.text("label", label, v.style(text_style(12.5, 0, k.text)))
+                v.text("keys", keys, v.style(text_style(12.5, 0, k.muted)))
+            }
+        }
+        return
+    }
+}
+
+priv fn tab_strip(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let n = a.tabs.len()
+    let room = v.vp().w - SIDE_W - 20.0 - 40.0
+    let w = std.num.min(190.0, room / n.to_f32() - 2.0)
+    let strip = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets { left: 10.0, right: 10.0, top: 6.0, bottom: 0.0 } })
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 2.0, style: strip }) { mut v =>
+        for i in 0..n {
+            let here = i == a.tab
+            let base = if here { k.bg } else { k.well }
+            let box = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 5.0, top: 0.0, bottom: 0.0 }, radii: .Some(ui.CornerRadii.new(8.0, 8.0, 0.0, 0.0)), bg: .Some(base), hover_bg: .Some(if here { base } else { k.lit(base) }) })
+            let face = if here { ui.FACE_MEDIUM } else { 0 }
+            let name = v.style(text_style(13.0, face, if here { k.text } else { k.muted }))
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(TABS_H - 6.0), align: .Center, style: box }) { mut v =>
+                v.on_click(.PickTab(i))
+                v.text_box("name", fit(a.title_of(a.tab_path(i)), w - 44.0, ui.Font.sized(13.0, face), mut v), .Fill, .Hug, name)
+                v.row("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(base), hover_bg: .Some(k.lit(k.lit(base))) }) }) { mut v =>
+                    v.on_click(.CloseTab(i))
+                    icon("icon", I_CLOSE, 13.0, k.muted, mut v)
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { button, .. } if button == ui.Button.Middle => .Send(.CloseTab(i))
+                    _ => .Pass
+                }
+            }
+        }
+        tool("add", I_PLUS, k, k.well, false, false, .NewTab, mut v)
+    }
+}
+
+/// Where the search and the path are typed.
+pub fn bar_field() -> ui.Id { ui.key("window").child("root").child("main").child("bar").child("typed") }
+
+priv fn path_row(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let step = v.style(ui.Style { radius: 6.0, bg: .Some(k.well), hover_bg: .Some(k.lit(k.well)), pad: ui.Insets.xy(7.0, 4.0), ..text_style(13.5, 0, k.muted) })
+    let last = v.style(ui.Style { radius: 6.0, bg: .Some(k.well), hover_bg: .Some(k.lit(k.well)), pad: ui.Insets.xy(7.0, 4.0), ..text_style(13.5, ui.FACE_SEMIBOLD, k.text) })
+    let sep = v.style(text_style(13.5, 0, k.muted))
+    let box = v.style(ui.Style { radius: 8.0, bg: .Some(k.well), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    let path = crumbs(a.hist.current, a.home, a.bin, if v.vp().w < 1000.0 { 3 } else { 5 }, a.lang)
+    // The folder itself matters most, so the ones above it give way first.
+    let room = v.vp().w - SIDE_W - 350.0
+    let first = path.len() - 1
+    let used = v.measure_text(shorten(path[first].name, 28), ui.Font.sized(13.5, ui.FACE_SEMIBOLD)) + 16.0
+    while first > 0 {
+        let more = v.measure_text(shorten(path[first - 1].name, 28), ui.Font.sized(13.5, 0)) + 24.0
+        if used + more > room { break }
+        used += more
+        first -= 1
+    }
+    v.row("path", ui.Box { h: .Fixed(34.0), align: .Center, gap: 1.0, style: box }) { mut v =>
+        for i in first..path.len() {
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                if i > first { v.text("sep", "/", sep) }
+                v.button_box("go", if i + 1 == path.len() { fit(shorten(path[i].name, 28), std.num.max(room - 16.0, 40.0), ui.Font.sized(13.5, ui.FACE_SEMIBOLD), mut v) } else { shorten(path[i].name, 28) }, .Hug, .Hug, if i + 1 == path.len() { last } else { step }, .Go(path[i].path.clone()))
+            }
+        }
+    }
+    // The empty part of the path is where one clicks to type another.
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } if button == ui.Button.Left => .Send(.EditPath)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn toolbar(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0) })
+    let field = v.style(ui.Style { pad: ui.Insets.xy(13.0, 7.0), radius: 8.0, bg: .Some(k.well), border_w: 1.0, border: .Some(k.accent), color: .Some(k.text), font: ui.Font.sized(13.5, 0) })
+    let area = a.area_in(v.vp())
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 3.0, style: bar }) { mut v =>
+        tool("back", I_BACK, k, k.bg, false, !a.hist.can_go_back(), .Back, mut v)
+        tool("forward", I_FORWARD, k, k.bg, false, !a.hist.can_go_forward(), .Forward, mut v)
+        tool("up", I_UP, k, k.bg, false, a.hist.current == "/", .Up, mut v)
+        v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+        if a.typing is .Some(_) { v.text_field("typed", a.lang.say("Путь", "Path"), a.edit, ui.FieldSpec { style: field }) { move c => .Edit(move c) } }
+        else if a.finding { v.field("typed", a.lang.say("Найти в папке", "Find in this folder"), a.filter, ui.FieldSpec { style: field }) { move s => .Filter(move s) } }
+        else { path_row(a, k, mut v) }
+        v.spacer("gap2", .Fixed(4.0), .Fixed(1.0))
+        if a.in_bin() {
+            let red = v.style(ui.Style { radius: 8.0, bg: .Some(k.bg), hover_bg: .Some(k.lit(k.bg)), pad: ui.Insets.xy(10.0, 8.0), ..text_style(13.0, ui.FACE_MEDIUM, if a.entries.is_empty() { k.muted } else { k.danger }) })
+            v.button_box("empty", a.lang.say("Очистить", "Empty"), .Hug, .Hug, red, .EmptyBin)
+        } else { tool("new", I_NEW, k, k.bg, false, false, .NewFolder, mut v) }
+        tool("find", if a.finding { I_CLOSE } else { I_SEARCH }, k, k.bg, a.finding, false, if a.finding { .Dismiss } else { .Find }, mut v)
+        tool("list", I_LIST, k, k.bg, !a.grid, false, .SetGrid { on: false, view: area }, mut v)
+        tool("tiles", I_GRID, k, k.bg, a.grid, false, .SetGrid { on: true, view: area }, mut v)
+        tool("peek", I_PANE, k, k.bg, a.peek, false, .Peek, mut v)
+    }
+}
+
+priv fn heading(label: str, key: fm.SortKey, opts: fm.ViewOptions) -> str {
+    if opts.key != key { return label.clone() }
+    if opts.descending { "$label ↓" } else { "$label ↑" }
+}
+
+/// One clickable column title.
+priv fn column(id: str, label: str, key: fm.SortKey, w: ui.Sizing, align: ui.TextAlign, opts: fm.ViewOptions, k: Ink, mut v: ui.View<Msg>) {
+    let cell = v.style(ui.Style { text_align: .Some(align), hover_color: .Some(k.text), inherit_hover: true, ..text_style(12.5, 0, if opts.key == key { k.text } else { k.muted }) })
+    v.row(id, ui.Box { w, h: .Fill, align: .Center }) { mut v =>
+        v.on_click(.Sort(key))
+        v.text_box("label", heading(label, key, opts), .Fill, .Hug, cell)
+    }
+}
+
+priv fn columns(a: App, k: Ink, mut v: ui.View<Msg>) {
+    let w = a.area_in(v.vp()).w
+    let head = v.style(ui.Style { pad: ui.Insets { left: LIST_PAD + 10.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    v.row("head", ui.Box { w: .Fixed(w + LIST_PAD - 10.0), h: .Fixed(HEAD_H), align: .Center, gap: 12.0, style: head }) { mut v =>
+        column("kind", a.lang.say("Тип", "Type"), .Kind, .Fixed(PIC_W), .Left, a.opts, k, mut v)
+        column("name", a.lang.say("Имя", "Name"), .Name, .Fill, .Left, a.opts, k, mut v)
+        if shows_size(w) { column("size", a.lang.say("Размер", "Size"), .Size, .Fixed(SIZE_W), .Right, a.opts, k, mut v) }
+        if shows_date(w) { column("date", a.lang.say("Изменён", "Modified"), .Modified, .Fixed(DATE_W), .Right, a.opts, k, mut v) }
+    }
+}
+
+priv fn shortcuts(a: App, mut v: ui.View<Msg>) {
+    let view = a.area_in(v.vp())
+    let line = lay(a.grid, view, TILES[a.zoom]).cols.to_i64()
+    let page = if a.grid { line * 3 } else { 15 }
+    v.key(.Up, ui.Mods {}, .Step { by: -line, view, extend: false })
+    v.key(.Down, ui.Mods {}, .Step { by: line, view, extend: false })
+    v.key(.Up, ui.Mods { shift: true }, .Step { by: -line, view, extend: true })
+    v.key(.Down, ui.Mods { shift: true }, .Step { by: line, view, extend: true })
+    v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAll)
+    v.key(.Escape, ui.Mods {}, if a.finding || a.typing is .Some(_) { .Dismiss } else { .SelectNone })
+    if a.grid {
+        v.key(.Left, ui.Mods {}, .Step { by: -1, view, extend: false })
+        v.key(.Right, ui.Mods {}, .Step { by: 1, view, extend: false })
+        v.key(.Left, ui.Mods { shift: true }, .Step { by: -1, view, extend: true })
+        v.key(.Right, ui.Mods { shift: true }, .Step { by: 1, view, extend: true })
+    }
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .SetGrid { on: false, view })
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .SetGrid { on: true, view })
+    v.key(.F { n: 12 }, ui.Mods {}, .Dropped)
+    v.key(.PageUp, ui.Mods {}, .Step { by: -page, view, extend: false })
+    v.key(.PageDown, ui.Mods {}, .Step { by: page, view, extend: false })
+    v.key(.Enter, ui.Mods {}, if a.typing is .Some(_) { .SubmitPath } else if a.finding && a.picked == 0 { .Edge { end: false, extend: false } } else { .OpenSelected })
+    v.key(.Up, ui.Mods { opt: true }, .Up)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
+    v.key(.F { n: 2 }, ui.Mods {}, .Rename)
+    v.key(.Delete, ui.Mods {}, .Trash)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewFolder)
+    v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .ToggleHidden)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Cut)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+    v.key(.Home, ui.Mods {}, .Edge { end: false, extend: false })
+    v.key(.End, ui.Mods {}, .Edge { end: true, extend: false })
+    v.key(.Home, ui.Mods { shift: true }, .Edge { end: false, extend: true })
+    v.key(.End, ui.Mods { shift: true }, .Edge { end: true, extend: true })
+    v.key(.Home, ui.Mods { opt: true }, .Home)
+    v.key(.Down, ui.Mods { opt: true }, .OpenSelected)
+    v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.Space, ui.Mods {}, .Peek)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Find)
+    v.key(.Char { ch: 'l' }, ui.Mods { cmd: true }, .EditPath)
+    v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .AddMark)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(.Delete, ui.Mods { shift: true }, .EraseNow)
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseThis)
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .ReopenTab)
+    v.key(.PageDown, ui.Mods { cmd: true }, .StepTab(1))
+    v.key(.PageUp, ui.Mods { cmd: true }, .StepTab(-1))
+    v.key(.PageDown, ui.Mods { cmd: true, shift: true }, .MoveTab(1))
+    v.key(.PageUp, ui.Mods { cmd: true, shift: true }, .MoveTab(-1))
+    v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .Zoom(1))
+    // Plus with Shift, and on the number pad.
+    v.key(.Char { ch: '=' }, ui.Mods { cmd: true, shift: true }, .Zoom(1))
+    v.key(.Char { ch: '+' }, ui.Mods { cmd: true, shift: true }, .Zoom(1))
+    v.key(.Char { ch: '+' }, ui.Mods { cmd: true }, .Zoom(1))
+    v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .Zoom(-1))
+    for i in 0..9u64 { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { opt: true }, .PickTab(i)) }
+}

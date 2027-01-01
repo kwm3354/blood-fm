@@ -2474,10 +2474,10 @@ static bool ui_measure_ensure_init_locked(void) {
         return false;
     }
     for (uint32_t w = 0; w < 4u; w++) {
-        ui_measure_fc_find("sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
+        ui_measure_fc_find(UI_SANS, ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
     }
     ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
-    ui_measure_fc_find("sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
+    ui_measure_fc_find(UI_SANS, FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
     ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
     if (!ui_measure_fc_find("DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
         !ui_measure_fc_find("Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {

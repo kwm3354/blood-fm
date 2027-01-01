@@ -1,0 +1,357 @@
+namespace fm
+
+priv fn hits(s: Search) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.found.len() { out.push("${s.dirs[i]}|${s.found[i].name}") }
+    std.text.join(out, ",")
+}
+
+priv fn search_all(root: str, text: str, show_hidden: bool, most: u64) -> Search needs { std.sys.Fs } {
+    let s = Search.new(root, text, show_hidden, most)
+    while !s.done { s.step(1) }
+    move s
+}
+
+test "search finds near names first and ignores case, including Cyrillic" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/a/b")?
+        std.sys.Fs.make_dir_all("/d/z")?
+        std.sys.write_text("/d/a/b/ОТЧЁТ.txt", "12345")?
+        std.sys.write_text("/d/z/отчёт 2.txt", "1")?
+        std.sys.write_text("/d/Отчёт.pdf", "123")?
+        let s = search_all("/d", " отчЁт ", false, 100)
+        assert hits(s) == "|Отчёт.pdf,z|отчёт 2.txt,a/b|ОТЧЁТ.txt"
+        assert s.found[2].size == 5 && s.path(2) == "/d/a/b/ОТЧЁТ.txt" && s.folder(0) == "/d"
+        assert !s.capped && s.unread == 0
+        // Folders themselves are found too.
+        assert hits(search_all("/", "z", false, 100)) == "d|z"
+    }
+}
+
+test "search leaves hidden files and folders out unless asked" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/.git")?
+        std.sys.write_text("/d/.git/note", "")?
+        std.sys.write_text("/d/.note", "")?
+        assert hits(search_all("/d", "note", false, 100)) == ""
+        assert hits(search_all("/d", "note", true, 100)) == "|.note,.git|note"
+    }
+}
+
+test "search does a bounded amount of work per step" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        for i in 0..50 { std.sys.write_text("/d/file-$i", "")? }
+        let s = Search.new("/d", "file", false, 1000)
+        s.step(FOLDER_COST + 1)
+        assert s.found.len() == 1 && !s.done
+        s.step(2 * (1 + MATCH_COST))
+        assert s.found.len() == 3
+        s.step(1_000_000)
+        assert s.found.len() == 50 && s.done && s.looked == 50
+        s.step(1_000_000)
+        assert s.found.len() == 50
+    }
+}
+
+test "search says when it hit the limit, and only then" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        for i in 0..5 { std.sys.write_text("/d/f$i", "")? }
+        let s = search_all("/d", "f", false, 4)
+        assert s.found.len() == 4 && s.capped
+        assert !search_all("/d", "f", false, 5).capped
+    }
+}
+
+test "search never enters linked folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/in")?
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/x-far", "")?
+        std.sys.Fs.symlink("/other", "/d/x-link")?
+        std.sys.Fs.symlink("/d", "/d/in/x-loop")?
+        assert hits(search_all("/d", "x-", false, 100)) == "|x-link,in|x-loop"
+    }
+}
+
+test "search skips the kernel's file systems from above but not when started there" {
+    provide { std.sys.MemFs } {
+        for dir in ["/proc/1", "/sys/1", "/dev/1", "/home/proc"] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(std.path.join(dir, "mem"), "")?
+        }
+        assert hits(search_all("/", "mem", false, 100)) == "home/proc|mem"
+        assert hits(search_all("/proc", "mem", false, 100)) == "1|mem"
+    }
+}
+
+test "search survives a missing folder, and blank text finds nothing" {
+    provide { std.sys.MemFs } {
+        let s = search_all("/gone", "a", false, 100)
+        assert s.done && s.unread == 1 && s.found.is_empty()
+        assert Search.new("/", "  ", false, 100).done
+    }
+}
+
+test "search goes through more folders than it keeps in the queue" {
+    provide { std.sys.MemFs } {
+        for i in 0..1500 {
+            std.sys.Fs.make_dir_all("/d/$i")?
+            if i % 100 == 0 { std.sys.write_text("/d/$i/note", "")? }
+        }
+        let s = search_all("/d", "note", false, 100)
+        assert s.found.len() == 15 && s.looked == 1515
+    }
+}
+
+test "archives are known by their ending" {
+    assert archive_kind("a.ZIP") == .Some(ArchiveKind.Zip)
+    assert archive_kind("a.tar.gz") == .Some(ArchiveKind.Tar) && archive_kind("a.tgz") == .Some(ArchiveKind.Tar)
+    assert archive_kind("log.gz") == .Some(ArchiveKind.Gz) && archive_kind("x.tar.zst") == .Some(ArchiveKind.Tar)
+    assert archive_kind("zip").is_none() && archive_kind(".gz").is_none() && archive_kind("отчёт.pdf").is_none()
+    let .Some(rar) = archive_kind("a.rar") else { assert false; return }
+    assert rar.missing() == "unrar" && unpack_run("/d/a.rar", "/d/s", ZipFacts {}).is_none()
+    assert stem_of("v1.2.tar.xz") == "v1.2" && stem_of("...gz") == "archive"
+}
+
+test "unpacking never lets a name become an option or a pattern" {
+    let .Some(z) = unpack_run("/d[1]/-a[1]*\\?.zip", "/d[1]/s", ZipFacts { dos: "CP866" }) else { assert false; return }
+    assert z.args[z.args.len() - 1] == "/d[1]/-a[[]1][*]\\\\[?].zip"
+    assert z.args.contains("CP866") && z.tool == "unzip" && z.program == "env"
+    assert unzip_spelling("/d/a\\b.zip") == "/d/a\\b.zip"
+    let .Some(g) = unpack_run("/d/-x.gz", "/d/s", ZipFacts {}) else { assert false; return }
+    assert g.out_path == "/d/s/-x" && g.args[g.args.len() - 1] == "/d/-x.gz"
+}
+
+test "packing passes every name as it is" {
+    let z = pack_run("/d", ["-rf", "@", "*"], "/d/s", .Zip)
+    assert std.text.join(z.args.slice(z.args.len() - 4, z.args.len()), " ") == "-- ./-rf ./@ ./*" && z.cwd == "/d"
+    let t = pack_run("/d", ["-rf", "a\\n"], "/d/s", .TarXz)
+    assert std.text.join(t.args.slice(t.args.len() - 3, t.args.len()), " ") == "-- -rf a\\n"
+    assert pack_name("/d", ["отчёт.v2.pdf"], false, .Zip) == "отчёт.v2.zip"
+    assert pack_name("/d", ["v1.2"], true, .TarZst) == "v1.2.tar.zst"
+    assert pack_name("/home/docs", ["a", "b"], false, .Zip) == "docs.zip" && pack_name("/", ["a", "b"], false, .Zip) == "archive.zip"
+    assert pack_name("/d", [".bashrc"], false, .Zip) == ".bashrc.zip"
+}
+
+/// A zip with empty files: the host each was made on, its flags and its name.
+priv fn small_zip(items: Vec<(u8, u8, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let table: Vec<u8> = []
+    for item in items {
+        let (host, high_flags, name) = item
+        let at = out.len()
+        for b in [0x50u8, 0x4b, 3, 4, 20, 0, 0, high_flags] { out.push(b) }
+        for _ in 0..18 { out.push(0) }
+        out.push(name.len().to_u8())
+        for _ in 0..3 { out.push(0) }
+        for b in name { out.push(b) }
+        for b in [0x50u8, 0x4b, 1, 2, 20, host, 20, 0, 0, high_flags] { table.push(b) }
+        for _ in 0..18 { table.push(0) }
+        table.push(name.len().to_u8())
+        for _ in 0..13 { table.push(0) }
+        table.push(at.to_u8())
+        for _ in 0..3 { table.push(0) }
+        for b in name { table.push(b) }
+    }
+    let start = out.len()
+    for b in table { out.push(b) }
+    for b in [0x50u8, 0x4b, 5, 6, 0, 0, 0, 0] { out.push(b) }
+    for b in [items.len().to_u8(), 0, items.len().to_u8(), 0] { out.push(b) }
+    for n in [table.len(), start] { for b in [n.to_u8(), 0, 0, 0] { out.push(b) } }
+    out.push(0)
+    out.push(0)
+    move out
+}
+
+test "the encoding of old zip names is guessed" {
+    provide { std.sys.MemFs } {
+        // `Отчёт` in both encodings, `Müller` and a UTF-8 `й`.
+        let cp866: Vec<u8> = [0x8e, 0xe2, 0xe7, 0xf1, 0xe2]
+        let cp1251: Vec<u8> = [0xce, 0xf2, 0xf7, 0xb8, 0xf2]
+        let latin: Vec<u8> = ['M', 0x81, 'l', 'l', 'e', 'r']
+        let utf8: Vec<u8> = [0xd0, 0xb9]
+        std.sys.Fs.write("/a.zip", small_zip([(0, 0, cp866.clone())]))?
+        assert zip_facts("/a.zip").dos == "CP866" && zip_facts("/a.zip").unix == "UTF-8"
+        std.sys.Fs.write("/a.zip", small_zip([(11, 0, cp1251), (3, 0, cp866)]))?
+        assert zip_facts("/a.zip").dos == "CP1251" && zip_facts("/a.zip").unix == "CP866"
+        std.sys.Fs.write("/a.zip", small_zip([(0, 0, latin)]))?
+        assert zip_facts("/a.zip").dos == "CP850"
+        std.sys.Fs.write("/a.zip", small_zip([(0, 8, utf8)]))?
+        assert zip_facts("/a.zip").dos == "UTF-8" && !zip_facts("/a.zip").locked
+        std.sys.write_text("/a.zip", "not a zip, but longer than its end record")?
+        assert zip_facts("/a.zip").dos == "UTF-8" && zip_facts("/gone").dos == "UTF-8"
+    }
+}
+
+test "packed zips say that their names are UTF-8" {
+    provide { std.sys.MemFs } {
+        let plain: Vec<u8> = ['a']
+        let utf8: Vec<u8> = [0xd0, 0xb9]
+        std.sys.Fs.make_dir_all("/d/s")?
+        std.sys.Fs.write("/d/s/archive.zip", small_zip([(3, 0, plain.clone()), (3, 0, utf8.clone())]))?
+        std.sys.write_text("/d/й.zip", "mine")?
+        let f = finish_pack("/d/s", "й.zip", .Zip, .En)
+        assert f.problem == "" && f.path == "/d/й (2).zip"
+        assert std.sys.Fs.read(f.path)? == small_zip([(3, 0, plain.clone()), (3, 8, utf8.clone())])
+        assert std.sys.Fs.read_text("/d/й.zip")? == "mine" && !std.sys.Fs.exists("/d/s")?
+    }
+}
+
+test "a lone item comes out under its own free name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/v1.2")?
+        let s = start_staging("/d")?
+        std.sys.Fs.make_dir_all(std.path.join(s, "v1.2"))?
+        std.sys.write_text(std.path.join(s, "v1.2/a"), "new")?
+        let f = finish_unpack(s, "/d/x.zip", .En)
+        assert f.path == "/d/v1.2 (2)" && f.problem == ""
+        assert std.sys.Fs.read_text("/d/v1.2 (2)/a")? == "new" && !std.sys.Fs.exists(s)?
+        assert std.sys.Fs.list("/d/v1.2")?.is_empty()
+    }
+}
+
+test "several items stay together in a folder named after the archive" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/x", "mine")?
+        let s = start_staging("/d")?
+        assert start_staging("/d")? != s
+        std.sys.write_text(std.path.join(s, "a"), "1")?
+        std.sys.write_text(std.path.join(s, "b"), "2")?
+        assert finish_unpack(s, "/d/x.tar.gz", .En).path == "/d/x (2)"
+        assert std.sys.Fs.read_text("/d/x (2)/b")? == "2" && std.sys.Fs.read_text("/d/x")? == "mine"
+        assert finish_unpack("/d/gone", "/d/x.zip", .En).problem == "file not found"
+    }
+}
+
+test "links that lead out of an archive are taken away" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/s/top/a/b")?
+        std.sys.write_text("/d/secret", "mine")?
+        std.sys.write_text("/d/s/top/file", "1")?
+        std.sys.Fs.symlink("../file", "/d/s/top/a/good")?
+        std.sys.Fs.symlink("/d/secret", "/d/s/top/abs")?
+        std.sys.Fs.symlink("../../secret", "/d/s/top/up")?
+        // Leads beside the folder that is moved out.
+        std.sys.Fs.symlink("../secret", "/d/s/top/beside")?
+        // By its text alone this one stays inside.
+        std.sys.Fs.symlink("../..", "/d/s/top/a/b/root")?
+        std.sys.Fs.symlink("a/b/root/../secret", "/d/s/top/sly")?
+        let f = finish_unpack("/d/s", "/d/x.zip", .En)
+        assert f.path == "/d/top" && f.dropped == 4
+        assert std.sys.Fs.exists("/d/top/a/good")? && std.sys.Fs.exists("/d/top/a/b/root")?
+        assert std.sys.Fs.read_text("/d/secret")? == "mine"
+        // A lone link is never moved out.
+        std.sys.Fs.make_dir_all("/d/s")?
+        std.sys.Fs.symlink("secret", "/d/s/l")?
+        assert finish_unpack("/d/s", "/d/y.zip", .En).path == "/d/y"
+    }
+}
+
+test "failures of the programs become short reasons" {
+    assert explain_run("unzip", 1, "warning: stripped absolute path spec", .En) == ""
+    assert explain_run("tar", 127, "env: «tar»: Нет такого файла", .En).contains("(tar)")
+    assert explain_run("tar", 2, "tar (child): xz: Cannot exec: No such file or directory\ntar (child): exiting", .En).contains("(xz)")
+    assert explain_run("unzip", 82, "", .Ru) == "архив защищён паролем"
+    assert explain_run("tar", 2, "tar: a: Cannot write: No space left on device", .Ru) == "на диске нет места"
+    assert explain_run("tar", 2, "xz: (stdin): Unexpected end of input", .En) == "the archive is damaged or incomplete"
+    assert explain_run("tar", 2, "tar: This does not look like a tar archive", .En) == "this isn't an archive, or it's damaged"
+    assert explain_run("zip", 9, "\n strange \n", .En) == "zip: strange" && explain_run("zip", 9, "", .En) == "zip failed with code 9"
+}
+
+const VIEWER: str = "[Desktop Entry]\nType=Application\nName=Viewer\nName[ru]=Просмотр\nName[ru_RU]=Просмотр РФ\nIcon=eye\nExec=viewer %U\nMimeType=image/png;text/plain;\n\n[Desktop Action new]\nName=New\nExec=viewer --new\n"
+
+priv fn opener(id: str, exec: str, more: str) -> Opener {
+    let text = "[Desktop Entry]\nType=Application\nName=N\nExec=${exec}\n${more}\n"
+    parse_opener(id, "/apps/$id", text, "en") ?? Opener { id: "broken", file: "", mimes: [] }
+}
+
+/// The command lines for `files`, with words apart by `|`.
+priv fn lines(a: Opener, files: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for r in a.runs(files, ["term", "-e"]) {
+        let words: Vec<str> = [r.program.clone()]
+        words.append_cloned(r.args)
+        out.push(std.text.join(words, "|"))
+    }
+    std.text.join(out, "\n")
+}
+
+test "a desktop file gives the localized name and only its main group" {
+    let .Some(a) = parse_opener("v.desktop", "/a/v.desktop", VIEWER, "ru_UA.UTF-8") else { assert false; return }
+    assert a.name == "Просмотр" && a.icon == "eye" && a.mimes.len() == 2 && lines(a, []) == "viewer"
+    assert (parse_opener("v", "", VIEWER, "ru_RU.UTF-8") ?? a.clone()).name == "Просмотр РФ"
+    assert (parse_opener("v", "", VIEWER, "de_DE") ?? a.clone()).name == "Viewer"
+    assert parse_opener("v", "", "[Desktop Entry]\nType=Link\nName=x\nExec=x\n", "ru").is_none()
+    assert fit("sr@latin", "sr_RS.UTF-8@latin") == 2 && fit("sr_RS@latin", "sr_RS.UTF-8@latin") == 4 && fit("sr", "") == 0
+}
+
+test "the default program comes first, removed and deleted ones not at all" {
+    let apps: Vec<Opener> = [
+        opener("gone.desktop", "a", "Hidden=true\nMimeType=text/plain;")
+        opener("first-twin.desktop", "a", "NoDisplay=true\nMimeType=text/plain;")
+        opener("edit.desktop", "a", "MimeType=text/plain;")
+        opener("quiet.desktop", "quiet", "NoDisplay=true\nMimeType=text/plain;")
+        opener("bad.desktop", "a", "MimeType=text/plain;")
+        opener("gone.desktop", "a", "MimeType=text/plain;")
+        opener("best.desktop", "a", "")
+        opener("extra.desktop", "a", "")
+        opener("twin.desktop", "a", "NoDisplay=true\nMimeType=text/plain;")
+    ]
+    let mine = parse_mime_apps("[Default Applications]\ntext/plain=missing.desktop;best.desktop;edit.desktop\n[Added Associations]\ntext/plain=extra.desktop;\n[Removed Associations]\ntext/plain=bad.desktop;\n")
+    let system = parse_mime_apps("[Default Applications]\ntext/plain=quiet.desktop\n[Added Associations]\ntext/plain=bad.desktop;\n")
+    let got = openers_for(["text/plain"], [mine, system], apps)
+    let ids: Vec<str> = []
+    for i in got { ids.push(apps[i].id.clone()) }
+    assert std.text.join(ids, " ") == "best.desktop extra.desktop edit.desktop quiet.desktop"
+}
+
+test "a file is also of the more general types" {
+    let table = "text/x-python3 text/x-python\ntext/x-python application/x-executable\ntext/x-python text/plain\n"
+    assert std.text.join(mime_family("text/x-python3", table), " ") == "text/x-python3 text/x-python application/x-executable text/plain application/octet-stream"
+    assert mime_family("inode/directory", table).len() == 1
+}
+
+test "field codes become arguments" {
+    let files: Vec<str> = ["/d/a b", "/d/-ы%"]
+    assert lines(opener("x", "x %F end", ""), files) == "x|/d/a b|/d/-ы%|end"
+    assert lines(opener("x", "x %U", ""), files) == "x|file:///d/a%20b|file:///d/-%D1%8B%25"
+    assert lines(opener("x", "x --in=%f", ""), files) == "x|--in=/d/a b\nx|--in=/d/-ы%"
+    assert lines(opener("x", "x %u", ""), []) == "x"
+    assert lines(opener("x", "x %i %c %k 100%% %d %m", "Icon=eye"), []) == "x|--icon|eye|N|/apps/x|100%"
+    // With no code for a file it still gets one.
+    assert lines(opener("x", "x", ""), ["/a"]) == "x|/a"
+    assert lines(opener("x", "x %f", "Terminal=true"), ["/a"]) == "term|-e|x|/a"
+    assert opener("x", "x %f", "Terminal=true").runs(["/a"], []).is_empty()
+}
+
+test "exec quoting follows the rules and never feeds a file name to a shell" {
+    let one: Vec<str> = ["/$$(rm)"]
+    assert lines(opener("x", "\"/opt/My App/run\" \"a \\\\\"b\\\\\" \\\\$$x\" %f", ""), one) == "/opt/My App/run|a \"b\" $$x|/$$(rm)"
+    assert lines(opener("x", "x '$$a b' \"\" \"%f\"", ""), one) == "x|$$a b||/$$(rm)"
+    assert lines(opener("x", "sh -c \"view %f\"", ""), one) == "sh|-c|view |/$$(rm)"
+    assert lines(opener("x", "x \"open", ""), one) == ""
+}
+
+test "programs are found in the standard places, the user's first" {
+    provide { std.sys.MemFs } {
+        let places = app_places(AppEnv { home: "/h", data_dirs: "/usr/share/:/usr/share:relative", current_desktop: "ubuntu:GNOME" })
+        assert std.text.join(places.dirs, " ") == "/h/.local/share/applications /usr/share/applications"
+        assert places.lists[0] == "/h/.config/ubuntu-mimeapps.list" && places.lists[2] == "/h/.config/mimeapps.list" && places.lists.len() == 12
+        for d in ["/h/.config", "/h/.local/share/applications", "/usr/share/applications/kde", "/bin"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/bin/viewer", "")?
+        std.sys.write_text("/usr/share/applications/kde/v.desktop", VIEWER)?
+        std.sys.write_text("/usr/share/applications/w.desktop", VIEWER)?
+        std.sys.write_text("/h/.local/share/applications/w.desktop", "[Desktop Entry]\nHidden=true\n")?
+        std.sys.write_text("/usr/share/applications/no.desktop", VIEWER.replace("Exec=viewer", "TryExec=absent\nExec=viewer"))?
+        std.sys.write_text("/h/.config/mimeapps.list", "[Default Applications]\nimage/png=no.desktop;w.desktop;kde-v.desktop\n")?
+        let apps = load_openers(places, "ru", "/sbin:/bin")
+        let got = openers_for(["image/png"], load_mime_apps(places), apps)
+        assert got.len() == 1 && apps[got[0]].id == "kde-v.desktop"
+        assert find_terminal("/bin").is_empty()
+        std.sys.write_text("/bin/xterm", "")?
+        assert std.text.join(find_terminal("/bin"), " ") == "xterm -e"
+    }
+}

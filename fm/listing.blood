@@ -2,7 +2,7 @@
 namespace fm
 
 @derive(Copy, Eq)
-pub enum SortKey { Name, Size, Modified }
+pub enum SortKey { Name, Size, Modified, Kind }
 
 @derive(Copy)
 pub struct ViewOptions {
@@ -74,13 +74,16 @@ pub fn natural_cmp(a: str, b: str) -> Ordering {
 priv fn compare(a: Entry, b: Entry, opts: ViewOptions) -> Ordering {
     let a_dir = a.kind == std.sys.FileKind.Dir
     let b_dir = b.kind == std.sys.FileKind.Dir
-    // Folders stay on top in both directions.
-    if a_dir != b_dir { return if a_dir { .Less } else { .Greater } }
+    // Folders stay on top in both directions, except by date: there a new folder is news like a file.
+    if a_dir != b_dir && opts.key != SortKey.Modified { return if a_dir { .Less } else { .Greater } }
     let by_key: Ordering = match opts.key {
         .Name => natural_cmp(a.folded, b.folded)
         .Size => if a.size < b.size { .Less } else if a.size > b.size { .Greater } else { .Equal }
         .Modified => if a.modified_ns < b.modified_ns { .Less } else if a.modified_ns > b.modified_ns { .Greater } else { .Equal }
+        .Kind => std.text.cmp(std.path.extension(a.folded) ?? "", std.path.extension(b.folded) ?? "")
     }
+    // By type, files of one type go by name.
+    if by_key is .Equal && opts.key == SortKey.Kind { return natural_cmp(a.folded, b.folded) }
     if by_key is .Equal { return std.text.cmp(a.name, b.name) }
     if !opts.descending { return by_key }
     if by_key is .Less { .Greater } else { .Less }

@@ -1,0 +1,445 @@
+/// "Open with": which programs open a type of file, and how to start one. Follows the freedesktop.org
+/// desktop entry and MIME applications specifications.
+namespace fm
+
+/// A program from a `.desktop` file.
+pub struct Opener {
+    /// Such as `org.gnome.Evince.desktop`, the name `mimeapps.list` knows it by.
+    pub id: str
+    pub file: str
+    pub name: str = ""
+    pub icon: str = ""
+    pub mimes: Vec<str>
+    /// `NoDisplay` keeps it out of menus only: by the specification it still opens files.
+    pub no_display: bool = false
+    /// Deleted by the user or not installed. It's still here, as it also hides a less important file with the same id.
+    pub hidden: bool = false
+    priv exec: str = ""
+    priv try_exec: str = ""
+    priv cwd: str = ""
+    priv terminal: bool = false
+}
+
+/// Undoes the escapes every text value may have: `\s`, `\n`, `\t`, `\r`, `\\`. Others stay for `Exec` and lists.
+priv fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != '\\' || i == s.len() {
+            out.push_byte(b)
+            continue
+        }
+        match s.byte(i) {
+            's' => out.push_byte(' ')
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            '\\' => out.push_byte('\\')
+            other => {
+                out.push_byte('\\')
+                out.push_byte(other)
+            }
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The filled parts of a list such as `a;b;`.
+priv fn parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.split(";") {
+        let t = p.trim()
+        if !t.is_empty() { out.push(move t) }
+    }
+    move out
+}
+
+priv struct Line { key: str, value: str }
+
+/// `key=value`, or nothing for comments and broken lines.
+priv fn key_value(line: str) -> Option<Line> {
+    if line.starts_with("#") { return .None }
+    let .Ok(at) = try line.find("=") else { return .None }
+    .Some(Line { key: line[0..at].trim(), value: line[at + 1..line.len()].trim() })
+}
+
+/// How well `Name[tag]` suits `locale`, 0 for not at all. `ru_RU@x` takes `ru_RU@x`, `ru_RU`, `ru@x`, `ru`, in this order.
+priv fn fit(tag: str, locale: str) -> u64 {
+    let at = locale.find("@") ?? locale.len()
+    let modifier = locale[at..locale.len()].clone()
+    let place = locale[0..at].clone()
+    let dot = place.find(".") ?? place.len()
+    place = place[0..dot].clone()
+    let under = place.find("_") ?? place.len()
+    let lang = place[0..under].clone()
+    if lang.is_empty() { 0 } else if tag == "${place}${modifier}" { 4 } else if tag == place { 3 } else if tag == "${lang}${modifier}" { 2 } else if tag == lang { 1 } else { 0 }
+}
+
+/// Reads one `.desktop` file. Nothing when it isn't a program that can be started. `locale` is such as `ru_RU.UTF-8` or `ru`.
+pub fn parse_opener(id: str, file: str, text: str, locale: str) -> Option<Opener> {
+    let out = Opener { id: id.clone(), file: file.clone(), mimes: [] }
+    let inside = false
+    let is_app = false
+    let best: u64 = 0
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            // Other groups are extra actions with their own `Name` and `Exec`.
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if !inside { continue }
+        let .Some(l) = key_value(line) else { continue }
+        match l.key {
+            "Type" => is_app = l.value == "Application"
+            "Name" => if best == 0 { out.name = unescape(l.value) }
+            "Icon" => out.icon = unescape(l.value)
+            "Exec" => out.exec = unescape(l.value)
+            "TryExec" => out.try_exec = unescape(l.value)
+            "Path" => out.cwd = unescape(l.value)
+            "MimeType" => out.mimes = parts(l.value)
+            "Terminal" => out.terminal = l.value == "true"
+            "NoDisplay" => out.no_display = l.value == "true"
+            "Hidden" => out.hidden = l.value == "true"
+            _ => {
+                if !l.key.starts_with("Name[") || !l.key.ends_with("]") { continue }
+                let good = fit(l.key[5..l.key.len() - 1], locale)
+                if good > best {
+                    best = good
+                    out.name = unescape(l.value)
+                }
+            }
+        }
+    }
+    if out.hidden { return .Some(move out) }
+    if !is_app || out.exec.is_empty() || out.name.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// What one `mimeapps.list` says about one type in one section.
+priv struct MimeRule { mime: str, ids: Vec<str> }
+
+pub struct MimeApps { priv defaults: Vec<MimeRule>, priv added: Vec<MimeRule>, priv removed: Vec<MimeRule> }
+
+pub fn parse_mime_apps(text: str) -> MimeApps {
+    let out = MimeApps { defaults: [], added: [], removed: [] }
+    let section = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            section = move line
+            continue
+        }
+        let .Some(l) = key_value(line) else { continue }
+        let rule = MimeRule { mime: l.key.clone(), ids: parts(l.value) }
+        match section {
+            "[Default Applications]" => out.defaults.push(move rule)
+            "[Added Associations]" => out.added.push(move rule)
+            "[Removed Associations]" => out.removed.push(move rule)
+            _ => {}
+        }
+    }
+    move out
+}
+
+priv fn ids_for(rules: Vec<MimeRule>, mime: str) -> Vec<str> {
+    for r in rules { if r.mime == mime { return r.ids.clone() } }
+    []
+}
+
+/// The index of a program that may be offered. The first with the id counts, even if it only hides the others.
+priv fn find_opener(apps: Vec<Opener>, id: str) -> Option<u64> {
+    for i in 0..apps.len() { if apps[i].id == id { return if apps[i].hidden { .None } else { .Some(i) } } }
+    .None
+}
+
+priv fn offer(mut out: Vec<u64>, apps: Vec<Opener>, id: str) {
+    let .Some(i) = find_opener(apps, id) else { return }
+    if out.contains(i) { return }
+    // Browsers install a second, undisplayed file that only repeats the first. One of them is enough.
+    for n in 0..out.len() {
+        let j = out[n]
+        if apps[i].name != apps[j].name || apps[i].exec != apps[j].exec { continue }
+        if apps[i].no_display { return }
+        if apps[j].no_display {
+            out[n] = i
+            return
+        }
+    }
+    out.push(i)
+}
+
+/// The default program for exactly `mime`: in the first list whose choice is installed.
+priv fn default_for(mime: str, lists: Vec<MimeApps>, apps: Vec<Opener>) -> Option<u64> {
+    for list in lists {
+        for id in ids_for(list.defaults, mime) { if find_opener(apps, id) is .Some(i) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Indexes of the `apps` that open a file, the default one first. `mimes` come from `mime_family`,
+/// `lists` and `apps` from the most important place to the least.
+pub fn openers_for(mimes: Vec<str>, lists: Vec<MimeApps>, apps: Vec<Opener>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // A default for plain text comes before a program that merely knows Python, as on the GNOME desktop.
+    for mime in mimes {
+        if default_for(mime, lists, apps) is .Some(i) {
+            out.push(i)
+            break
+        }
+    }
+    for mime in mimes {
+        if default_for(mime, lists, apps) is .Some(i) { offer(mut out, apps, apps[i].id) }
+        let removed: Vec<str> = []
+        for list in lists {
+            for id in ids_for(list.added, mime) { if !removed.contains(id) { offer(mut out, apps, id) } }
+            removed.append_cloned(ids_for(list.removed, mime))
+        }
+        for a in apps { if a.mimes.contains(mime) && !removed.contains(a.id) { offer(mut out, apps, a.id) } }
+    }
+    move out
+}
+
+/// The type itself and the more general ones it belongs to, nearest first: a Python script is also plain text.
+/// `subclasses` is the text of `/usr/share/mime/subclasses`, with lines such as `text/x-python text/plain`.
+pub fn mime_family(mime: str, subclasses: str) -> Vec<str> {
+    let out: Vec<str> = [mime.clone()]
+    let lines = subclasses.lines()
+    let at: u64 = 0
+    while at < out.len() {
+        let start = "${out[at]} "
+        for l in lines {
+            if !l.starts_with(start) { continue }
+            let parent = l[start.len()..l.len()].trim()
+            if !out.contains(parent) { out.push(move parent) }
+        }
+        at += 1
+    }
+    // These two hold without being written down.
+    if mime.starts_with("text/") && !out.contains("text/plain") { out.push("text/plain") }
+    if !mime.starts_with("inode/") && !out.contains("application/octet-stream") { out.push("application/octet-stream") }
+    move out
+}
+
+/// The environment variables that say where programs are described. Empty ones get their standard values.
+pub struct AppEnv {
+    pub home: str
+    pub config_home: str = ""
+    pub config_dirs: str = ""
+    pub data_home: str = ""
+    pub data_dirs: str = ""
+    pub current_desktop: str = ""
+}
+
+/// Files and folders to read, the most important first.
+pub struct AppPlaces { pub lists: Vec<str>, pub dirs: Vec<str> }
+
+priv fn or_else(s: str, other: str) -> str { if s.is_empty() { other.clone() } else { s.clone() } }
+
+priv fn push_new(mut out: Vec<str>, move s: str) { if !out.contains(s) { out.push(move s) } }
+
+pub fn app_places(env: AppEnv) -> AppPlaces {
+    let configs: Vec<str> = [or_else(env.config_home, std.path.join(env.home, ".config"))]
+    for d in or_else(env.config_dirs, "/etc/xdg").split(":") { if d.starts_with("/") { push_new(mut configs, d.clone()) } }
+    let datas: Vec<str> = [or_else(env.data_home, std.path.join(env.home, ".local/share"))]
+    for d in or_else(env.data_dirs, "/usr/local/share:/usr/share").split(":") {
+        if d.starts_with("/") { push_new(mut datas, if d.len() > 1 && d.ends_with("/") { d[0..d.len() - 1].clone() } else { d.clone() }) }
+    }
+    let out = AppPlaces { lists: [], dirs: [] }
+    for d in datas { out.dirs.push(std.path.join(d, "applications")) }
+    configs.append_cloned(out.dirs)
+    for d in configs {
+        for desktop in env.current_desktop.split(":") {
+            if !desktop.is_empty() && !desktop.contains("/") { out.lists.push(std.path.join(d, "${std.text.ascii_lower_str(desktop)}-mimeapps.list")) }
+        }
+        out.lists.push(std.path.join(d, "mimeapps.list"))
+    }
+    move out
+}
+
+pub fn load_mime_apps(places: AppPlaces) -> Vec<MimeApps> needs { std.sys.Fs } {
+    let out: Vec<MimeApps> = []
+    for path in places.lists {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !text.is_empty() { out.push(parse_mime_apps(text)) }
+    }
+    move out
+}
+
+/// `kde/okular.desktop` has the id `kde-okular.desktop`.
+priv fn load_folder(dir: str, prefix: str, locale: str, depth: u64, mut out: Vec<Opener>) needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(items) = listed else { return }
+    for item in items {
+        let path = std.path.join(dir, item.name)
+        if item.kind == std.sys.FileKind.Dir {
+            if depth > 0 { load_folder(path, "${prefix}${item.name}-", locale, depth - 1, mut out) }
+            continue
+        }
+        if !item.name.ends_with(".desktop") { continue }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if parse_opener("${prefix}${item.name}", path, text, locale) is .Some(a) { out.push(a.clone()) }
+    }
+}
+
+/// Every program described in `places`. Those that aren't there are `hidden`. `path` is the `PATH` variable.
+pub fn load_openers(places: AppPlaces, locale: str, path: str) -> Vec<Opener> needs { std.sys.Fs } {
+    let out: Vec<Opener> = []
+    for dir in places.dirs { load_folder(dir, "", locale, 3, mut out) }
+    for i in 0..out.len() { if !is_installed(out[i], path) { out[i].hidden = true } }
+    move out
+}
+
+priv fn on_path(program: str, path: str) -> bool needs { std.sys.Fs } {
+    if program.starts_with("/") { return std.sys.Fs.exists(program) ?? false }
+    for dir in path.split(":") {
+        if dir.starts_with("/") && (std.sys.Fs.exists(std.path.join(dir, program)) ?? false) { return true }
+    }
+    false
+}
+
+priv fn is_installed(a: Opener, path: str) -> bool needs { std.sys.Fs } {
+    if !a.try_exec.is_empty() && !on_path(a.try_exec, path) { return false }
+    let words = split_exec(a.exec)
+    !words.is_empty() && on_path(words[0].text, path)
+}
+
+/// The start of a command line that runs a program in a terminal window, or nothing if no known terminal is there.
+pub fn find_terminal(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if on_path("xdg-terminal-exec", path) { return ["xdg-terminal-exec"] }
+    for name in ["x-terminal-emulator", "konsole", "xterm"] { if on_path(name, path) { return [name.clone(), "-e"] } }
+    for name in ["ptyxis", "kgx", "gnome-terminal"] { if on_path(name, path) { return [name.clone(), "--"] } }
+    []
+}
+
+/// `/a b` is `file:///a%20b`.
+pub fn path_uri(path: str) -> str {
+    let out = "file://"
+    std.enc.push_percent(mut out, path, .Path)
+    move out
+}
+
+priv struct Word { text: str, quoted: bool }
+
+/// Splits `Exec` into words. Double quotes are the specification's; single quotes and a lone backslash
+/// aren't, but files in use have them. An unclosed quote makes the whole line useless.
+priv fn split_exec(exec: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let quoted = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < exec.len() {
+        let b = exec.byte(i)
+        i += 1
+        if b == '\\' && quote != '\'' && i < exec.len() {
+            let next = exec.byte(i)
+            // Inside double quotes a backslash works only before these four.
+            if quote == 0 || next == '"' || next == '`' || next == '$' || next == '\\' { i += 1 } else { next = b }
+            word.push_byte(next)
+            started = true
+        } else if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            started = true
+            quoted = true
+        } else if b == ' ' || b == '\t' || b == '\n' {
+            if started { out.push(Word { text: std.text.from_utf8_lossy(word.view_of()), quoted }) }
+            word.clear()
+            started = false
+            quoted = false
+        } else {
+            word.push_byte(b)
+            started = true
+        }
+    }
+    if quote != 0 { return [] }
+    if started { out.push(Word { text: std.text.from_utf8_lossy(word.view_of()), quoted }) }
+    move out
+}
+
+/// Puts the values of field codes into one word. Nothing when only an absent file was there.
+/// Inside longer quoted text a file code is left out, as the specification forbids it: in
+/// `sh -c "view %f"` a file's name would be run as a command.
+priv fn fill(a: Opener, w: Word, file: str) -> Option<str> {
+    let out = ""
+    let from: u64 = 0
+    let lost = false
+    while from < w.text.len() {
+        let .Ok(at) = try w.text.find_from("%", from) else { break }
+        out.push(w.text[from..at])
+        if at + 1 == w.text.len() {
+            from = at
+            break
+        }
+        from = w.text.floor_char_boundary(at + 2)
+        // A letter that isn't ASCII can't be a code.
+        if from < at + 2 {
+            from = at + 1
+            continue
+        }
+        match w.text.byte(at + 1) {
+            '%' => out.push("%")
+            'c' => out.push(a.name)
+            'k' => out.push(a.file)
+            'f' | 'F' | 'u' | 'U' => {
+                let code = w.text.byte(at + 1)
+                if file.is_empty() || (w.quoted && w.text.len() > 2) { lost = true } else if code == 'u' || code == 'U' { out.push(path_uri(file)) } else { out.push(file) }
+            }
+            // `%i` inside a word and the old `%d %D %n %N %v %m` mean nothing.
+            _ => lost = true
+        }
+    }
+    out.push(w.text[from..w.text.len()])
+    if lost && out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn takes(words: Vec<Word>, upper: str, lower: str) -> bool {
+    for w in words { if w.text == upper || w.text == lower { return true } }
+    false
+}
+
+/// What to start to open `files`, which are absolute paths. A program that takes one file at a time is started
+/// for each. `terminal` comes from `find_terminal`. Nothing when `Exec` is broken or there's no terminal for a
+/// program that needs one.
+pub fn Opener.runs(a: Opener, files: Vec<str>, terminal: Vec<str>) -> Vec<Run> {
+    let words = split_exec(a.exec)
+    if words.is_empty() || words[0].text.is_empty() || (a.terminal && terminal.is_empty()) { return [] }
+    let together = files.is_empty() || takes(words, "%F", "%U")
+    let out: Vec<Run> = []
+    for n in 0..if together { 1 } else { files.len() } {
+        let args: Vec<str> = if a.terminal { terminal.clone() } else { [] }
+        let placed = false
+        let file = if files.is_empty() { "" } else { files[n].clone() }
+        for w in words {
+            if w.text == "%F" || w.text == "%U" {
+                for f in files { args.push(if w.text == "%U" { path_uri(f) } else { f.clone() }) }
+                placed = true
+            } else if w.text == "%i" {
+                if !a.icon.is_empty() { args.append_cloned(["--icon", a.icon.clone()]) }
+            } else if fill(a, w, file) is .Some(text) {
+                args.push(text.clone())
+                placed = placed || has_file_code(w)
+            }
+        }
+        // With no code at all the program still gets the file, as in other file managers.
+        if !placed && !file.is_empty() { args.push(move file) }
+        let program = args[0].clone()
+        args.drop_front(1)
+        out.push(Run { program: move program, args: move args, cwd: a.cwd.clone() })
+    }
+    move out
+}
+
+/// Whether `fill` puts the file into this word.
+priv fn has_file_code(w: Word) -> bool {
+    if w.quoted && w.text.len() > 2 { return false }
+    let plain = w.text.replace("%%", "")
+    plain.contains("%f") || plain.contains("%u") || plain.contains("%F") || plain.contains("%U")
+}

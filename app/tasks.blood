@@ -1,0 +1,47 @@
+/// Other programs run in the background, so that one that waits (for a password, for a slow disk)
+/// never freezes the window. This program starts itself as `--run DIR PROGRAM ARGS`, and the window
+/// looks into DIR for the result.
+namespace fm.app
+
+@derive(Copy, Eq)
+pub enum TaskKind { Mount, Unmount, Erase }
+
+pub struct Task { pub dir: str, pub kind: TaskKind, pub about: str }
+
+pub struct Finished { pub ok: bool, pub out: str, pub err: str }
+
+priv fn run_task(dir: str, program: str, move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let done = try std.sys.run_bytes(cmd, 4_000_000)
+    let ok = false
+    if done is .Ok(r) {
+        ok = r.status == std.sys.Exit.Code(0)
+        let _ = try std.sys.write_text(std.path.join(dir, "out"), std.text.from_utf8_lossy(r.stdout))
+        let _ = try std.sys.write_text(std.path.join(dir, "err"), std.text.from_utf8_lossy(r.stderr))
+    }
+    // Last, because it says that the rest is there.
+    let _ = try std.sys.write_text(std.path.join(dir, "status"), if ok { "ok" } else { "bad" })
+    0
+}
+
+priv fn start_task(base: str, serial: u64, kind: TaskKind, about: str, program: str, args: Vec<str>) -> Option<Task> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(base, "blood-fm-${std.sys.Process.pid()}-task-$serial")
+    let made = try std.sys.Fs.create_dir_mode(dir, 448)
+    if made is .Err(_) { return .None }
+    let all: Vec<str> = ["--run", dir.clone(), program.clone()]
+    for x in args { all.push(x.clone()) }
+    if !again(move all) { return .None }
+    .Some(Task { dir: move dir, kind, about: about.clone() })
+}
+
+/// The result of a task, once. Its folder goes away with it.
+priv fn take_result(t: Task) -> Option<Finished> needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text(std.path.join(t.dir, "status")) ?? ""
+    if status.is_empty() { return .None }
+    let f = Finished { ok: status == "ok", out: std.sys.Fs.read_text(std.path.join(t.dir, "out")) ?? "", err: std.sys.Fs.read_text(std.path.join(t.dir, "err")) ?? "" }
+    let _ = try std.sys.Fs.remove_tree(t.dir)
+    .Some(move f)
+}

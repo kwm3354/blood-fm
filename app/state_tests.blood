@@ -152,8 +152,8 @@ test "arrows keep the selection on screen" {
 
 test "sizes read well" {
     assert human_size(0, .Ru) == "0 Б"
-    assert human_size(1536, .Ru) == "1.5 КБ"
-    assert human_size(5368709120, .Ru) == "5.0 ГБ"
+    assert human_size(1536, .Ru) == "1,5 КБ"
+    assert human_size(5368709120, .Ru) == "5,0 ГБ"
 }
 
 test "a new folder appears selected, and a taken name is refused" {

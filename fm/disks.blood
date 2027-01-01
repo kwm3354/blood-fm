@@ -1,0 +1,208 @@
+/// Disks for the sidebar. Programs are only described here: `app` runs them and hands back the text.
+namespace fm
+
+pub struct Disk {
+    pub device: str
+    pub name: str
+    /// Where it is mounted, or empty.
+    pub mount: str
+    pub size: u64
+    pub free: u64
+    /// Can be pulled out: a USB stick, a memory card, an optical disc.
+    pub removable: bool
+    /// Mounted at `/`.
+    pub system: bool
+}
+
+/// One line of `lsblk`, before deciding whether people want to see it.
+priv struct Block {
+    path: str
+    /// The disk this is a part of, or empty.
+    parent: str
+    kind: str
+    fs: str
+    label: str
+    part_type: str
+    size: u64
+    free: u64
+    mounts: Vec<str>
+    removable: bool
+}
+
+/// Partition types that hold no files of the user's: GPT identifiers, then old MBR codes.
+const SERVICE_PARTITIONS: [str; 12] = [
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", // EFI
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae", // Microsoft reserved
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac", // Windows recovery
+    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", // swap
+    "21686148-6449-6e6f-744e-656564454649", // BIOS boot
+    "bc13c2ff-59e6-4262-a352-b275fd6f7172", // Linux /boot
+    "426f6f74-0000-11aa-aa11-00306543ecac", // Apple recovery
+    "0xef", // EFI
+    "0x27", // Windows recovery
+    "0x12", // maker's recovery
+    "0x82", // swap
+    "0xee", // placeholder in front of GPT
+]
+
+/// Labels that makers give to recovery partitions of an ordinary type, in lowercase. udisks hides them too.
+const SERVICE_LABELS: [str; 10] = [
+    "recovery", "lenovo_recovery", "hp_recovery", "recovery_partition", "system_reserved"
+    "system reserved", "winre_drv", "dellutility", "dellrestore", "diags"
+]
+
+/// Parts of the running system that people reach through `/`.
+const SYSTEM_MOUNTS: [str; 9] = ["/boot", "/home", "/usr", "/var", "/opt", "/srv", "/tmp", "/root", "/nix"]
+
+pub fn disk_args() -> Vec<str> {
+    ["--json", "--list", "--bytes", "--output", "PATH,PKNAME,TYPE,FSTYPE,LABEL,PARTTYPE,SIZE,FSAVAIL,MOUNTPOINTS,RM,HOTPLUG"]
+}
+
+/// Mount points of one line. Swap is listed as `[SWAP]`, and an unmounted disk as one null.
+priv fn read_mounts(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = c.opt_field("mountpoints")? else { return move out }
+    while list.next_elem()? is .Some(item) {
+        if item.kind()? is .Null { continue }
+        out.push(item.as_str()?)
+    }
+    move out
+}
+
+priv fn read_block(c: std.json.Cursor) -> Block fails { std.json.Bad } {
+    Block {
+        path: c.str_or("path", "")?
+        parent: c.str_or("pkname", "")?
+        kind: c.str_or("type", "")?
+        fs: c.str_or("fstype", "")?
+        label: c.str_or("label", "")?
+        part_type: std.text.lower(c.str_or("parttype", "")?)
+        size: c.u64_or("size", 0)?
+        free: c.u64_or("fsavail", 0)?
+        mounts: read_mounts(c)?
+        removable: c.bool_or("rm", false)? || c.bool_or("hotplug", false)?
+    }
+}
+
+priv fn read_blocks(text: str) -> Vec<Block> fails { std.json.Bad } {
+    let out: Vec<Block> = []
+    let bytes = std.bytes.of_str(text)
+    let list = std.json.Cursor.new(bytes.view_of()).field("blockdevices")?
+    while list.next_elem()? is .Some(item) { out.push(read_block(item)?) }
+    move out
+}
+
+priv fn any_of(list: [str], what: str) -> bool {
+    for x in list { if x == what { return true } }
+    false
+}
+
+/// Something inside which other devices live: a locked disk, a part of a volume group or of an array.
+priv fn is_container(fs: str) -> bool { fs == "crypto_LUKS" || fs == "BitLocker" || fs.ends_with("_member") }
+
+/// The mount point to open: `/` first, because snap and containers mount pieces of the same disk elsewhere.
+priv fn main_mount(b: Block) -> str {
+    if any_of(b.mounts, "/") { return "/" }
+    for m in b.mounts { if m.starts_with("/") { return m.clone() } }
+    ""
+}
+
+priv fn is_shown(b: Block) -> bool {
+    let mount = main_mount(b)
+    if mount == "/" { return true }
+    if b.kind == "loop" || b.fs.is_empty() || b.fs == "swap" || is_container(b.fs) { return false }
+    if any_of(SERVICE_PARTITIONS, b.part_type) { return false }
+    if (b.fs == "ntfs" || b.fs == "vfat") && any_of(SERVICE_LABELS, std.text.lower(b.label)) { return false }
+    !any_of(SYSTEM_MOUNTS, mount) && !mount.starts_with("/boot/")
+}
+
+/// An installer image written to a stick shows up both as the whole stick and as its partition.
+priv fn has_shown_part(blocks: Vec<Block>, whole: Block) -> bool {
+    for b in blocks {
+        if !b.parent.is_empty() && whole.path == "/dev/${b.parent}" && is_shown(b) { return true }
+    }
+    false
+}
+
+const MB: u64 = 1_048_576
+const GB: u64 = 1_073_741_824
+const TB: u64 = 1_099_511_627_776
+
+/// A round size for a name: `317 GB`. Only terabytes need a digit after the point.
+priv fn round_size(n: u64, lang: Lang) -> str {
+    if n >= TB { return "${n / TB}.${n % TB * 10 / TB} ${lang.say("ТБ", "TB")}" }
+    if n >= GB { return "${(n + GB / 2) / GB} ${lang.say("ГБ", "GB")}" }
+    "${(n + MB / 2) / MB} ${lang.say("МБ", "MB")}"
+}
+
+priv fn disk_name(b: Block, system: bool, lang: Lang) -> str {
+    if system { return lang.say("Система", "System") }
+    let label = b.label.trim()
+    if !label.is_empty() { return label.clone() }
+    "${lang.say("Диск", "Disk")} ${round_size(b.size, lang)}"
+}
+
+/// Disks worth showing, the system one first. Text that isn't `lsblk` output gives no disks.
+pub fn parse_disks(text: str, lang: Lang) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    let rest: Vec<Disk> = []
+    let blocks = try { read_blocks(text)? } catch { std.json.Bad { .. } => return move out }
+    let seen: Set<str> = Set.new()
+    for b in blocks {
+        if !is_shown(b) { continue }
+        let mount = main_mount(b)
+        if mount.is_empty() && has_shown_part(blocks, b) { continue }
+        // A volume over several disks is listed once under each.
+        if !seen.insert(b.path.clone()) { continue }
+        let system = mount == "/"
+        let disk = Disk {
+            device: b.path.clone(), name: disk_name(b, system, lang), mount: move mount
+            size: b.size, free: b.free, removable: b.removable, system
+        }
+        if system { out.push(move disk) } else { rest.push(move disk) }
+    }
+    for d in move rest { out.push(move d) }
+    move out
+}
+
+/// Fails at once where a password is needed. Without the last argument the desktop asks for one.
+pub fn mount_args(device: str) -> Vec<str> { ["mount", "--block-device", device.clone(), "--no-user-interaction"] }
+
+pub fn unmount_args(device: str) -> Vec<str> { ["unmount", "--block-device", device.clone(), "--no-user-interaction"] }
+
+/// Cuts the power of the whole drive, so every partition on it has to be unmounted first.
+pub fn eject_args(device: str) -> Vec<str> { ["power-off", "--block-device", device.clone(), "--no-user-interaction"] }
+
+/// The folder from `Mounted /dev/sdb1 at /media/me/STICK`, or empty when the text is anything else.
+pub fn mounted_at(text: str) -> str {
+    let line = text.trim()
+    if !line.starts_with("Mounted ") || line.contains("\n") { return "" }
+    let at = line.find(" at /") catch { NotFound { .. } => return "" }
+    // Older versions end the sentence with a dot, which a folder name may also do.
+    if line.ends_with(".") { return "" }
+    line[at + 4..line.len()].clone()
+}
+
+priv fn mentions(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+/// Why `udisksctl` refused, in a few words.
+pub fn mount_problem(text: str, lang: Lang) -> str {
+    let t = std.text.lower(text)
+    if mentions(t, ["notauthorized", "not authorized"]) { return lang.say("нужны права администратора", "administrator rights are needed") }
+    if mentions(t, ["hibernat", "unclean file system", "metadata kept in windows cache", "fast restart"]) {
+        return lang.say("Windows не выключена до конца: выключите её полностью", "Windows is not fully shut down: shut it down completely")
+    }
+    if mentions(t, ["devicebusy", "is busy", "in use"]) { return lang.say("диск занят: закройте открытые с него файлы", "the disk is busy: close the files opened from it") }
+    if mentions(t, ["alreadymounted", "already mounted"]) { return lang.say("диск уже подключён", "the disk is already mounted") }
+    if mentions(t, ["notmounted", "not mounted"]) { return lang.say("диск уже отключён", "the disk is not mounted") }
+    if mentions(t, ["error looking up object", "no such device", "no medium"]) { return lang.say("диск не найден", "the disk is gone") }
+    if mentions(t, ["unknown filesystem type", "not a mountable filesystem"]) { return lang.say("файловая система не поддерживается", "the file system is not supported") }
+    // The newer NTFS driver says only this about a disk that Windows left unfinished.
+    if t.contains("wrong fs type") {
+        return lang.say("файловая система повреждена или Windows не выключена до конца", "the file system is damaged, or Windows is not fully shut down")
+    }
+    lang.say("неизвестная ошибка", "unknown error")
+}

@@ -1377,6 +1377,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     nfds_t watch_end = n;
     nfds_t dir_idx = n;
     fds[n++] = (struct pollfd){ .fd = g_dir_watch.fd, .events = POLLIN };
+    fds[n++] = (struct pollfd){ .fd = g_sys_watch.mounts, .events = POLLPRI };
     nfds_t g_idx = 0;
     if (host && timeout > 0) {
         int gw = global_wake_fd();
@@ -1401,6 +1402,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     }
     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
     if (ready > 0 && (fds[dir_idx].revents & POLLIN)) dir_watch_read();
+    if (ready > 0 && (fds[dir_idx + 1].revents & POLLPRI)) sys_watch_note(1u);
     if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
     if (display && ready >= 0) display->revents = fds[0].revents;
     return ready;

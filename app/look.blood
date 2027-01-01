@@ -1,0 +1,147 @@
+/// Colors and line icons, shared by everything that draws.
+namespace fm.app
+
+/// A filing cabinet: gray-green enamel, yellow folders, and pictures as the brightest thing around.
+@derive(Copy)
+priv struct Ink {
+    bg: ui.Color
+    /// Sunk below the page: tab strip and fields.
+    well: ui.Color
+    /// Floats above the page: menus and questions.
+    pop: ui.Color
+    line: ui.Color
+    text: ui.Color
+    mid: ui.Color
+    muted: ui.Color
+    accent: ui.Color
+    /// Behind chosen files and the open place.
+    pick: ui.Color
+    folder: ui.Color
+    folder_tab: ui.Color
+    /// The size bar of an ordinary file.
+    bar: ui.Color
+    danger: ui.Color
+    /// Text on the accent and on red.
+    on_accent: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn ink(light: bool) -> Ink {
+    if light {
+        return Ink {
+            bg: rgb(0xf7f9f7), well: rgb(0xebefec), pop: rgb(0xffffff), line: rgb(0xdde3df), text: rgb(0x17201c), mid: rgb(0x47544e), muted: rgb(0x63706a)
+            accent: rgb(0x1d7a60), pick: rgb(0xcfe7dd), folder: rgb(0xdca544), folder_tab: rgb(0xb9852c), bar: rgb(0xbdd0c7), danger: rgb(0xb3372f), on_accent: rgb(0xffffff)
+        }
+    }
+    Ink {
+        bg: rgb(0x1a1f1e), well: rgb(0x141817), pop: rgb(0x252c2a), line: rgb(0x2b3130), text: rgb(0xe7ebe8), mid: rgb(0xa9b4af), muted: rgb(0x87938d)
+        accent: rgb(0x72c6ab), pick: rgb(0x27473d), folder: rgb(0xe2b566), folder_tab: rgb(0xb98d45), bar: rgb(0x3c4f48), danger: rgb(0xff8a80), on_accent: rgb(0x10201a)
+    }
+}
+
+/// `base` as it looks under the mouse.
+pub fn Ink.lit(k: Ink, base: ui.Color) -> ui.Color { ui.Color.over_srgb(base, k.text, 0.055) }
+
+priv fn text_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color), pad: ui.Insets.zero() }
+}
+
+/// An icon is a few lines on a 32 by 32 grid. Two characters are a point, `0`-`9` then `a`-`w`; a word
+/// is a line through its points, and a word starting with `(` is a circle: center and radius.
+const I_HOME: str = "3gg4tg 6d6sqsqd dsdkjkjs"
+const I_DESKTOP: str = "35t5tn3n35 bsls gngs"
+const I_DOWNLOAD: str = "g4gl 9eglne 5o5srsro"
+const I_DOCUMENT: str = "73j3p9pt7t73 bglg bmlm"
+const I_PICTURE: str = "35t5tr3r35 3ncejlnhtm (mb2"
+const I_VIDEO: str = "35t5tr3r35 959r n5nr 3g9g ngtg"
+const I_MUSIC: str = "bpb6q3qm (8p3 (nm3"
+const I_FOLDER: str = "3q36c6fatatq3q"
+const I_DISK: str = "53r3rt5t53 (gd6 kpnp"
+const I_STICK: str = "8cocot8t8c bcb4l4lc"
+const I_TRASH: str = "58r8 c8c4k4k8 789tntp8 dddo jdjo"
+const I_SEARCH: str = "(dd9 kkss"
+const I_LIST: str = "b7t7 bgtg bptp 3757 3g5g 3p5p"
+const I_GRID: str = "44d4dd4d44 j4s4sdjdj4 4jdjds4s4j jjsjssjsjj"
+const I_MENU: str = "48s8 4gsg 4oso"
+const I_BACK: str = "k59gkr"
+const I_FORWARD: str = "c5ngcr"
+const I_UP: str = "5kg9rk"
+const I_CLOSE: str = "99nn n99n"
+const I_PLUS: str = "g5gr 5grg"
+const I_EJECT: str = "6jg7qj6j 6pqp"
+const I_COPY: str = "bbsbssbsbb m7m4444m8m"
+const I_CUT: str = "(8o4 (oo4 akm4 mka4"
+const I_PASTE: str = "66q6qt6t66 c3k3k9c9c3"
+const I_RENAME: str = "6q8jm5rado6q"
+const I_OPEN: str = "i6666qqqqe fhs4 l4s4sb"
+const I_MARK: str = "84o4osgl8s84"
+const I_EYE: str = "3g99n9tgnn9n3g (gg4"
+/// A window with a pane on its right.
+const I_PANE: str = "35t5tr3r35 j5jr mbqb mgqg"
+const I_NEW: str = "3q36c6fatatq3q gegm ciki"
+const I_RESTORE: str = "d66ddk 6dkdqjkqcq"
+const I_TERMINAL: str = "35t5tr3r35 8bdg8l flml"
+
+priv fn grid_value(b: u8) -> f32 {
+    let n: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'w' { b - 'a' + 10 } else { 0 }
+    n.to_f32()
+}
+
+priv fn icon(key: str, shape: str, size: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let u = size / 32.0
+    let st = ui.canvas.StrokeStyle { width: std.num.max(1.25, size * 0.082), ink: color, caps: ui.CAP_ROUND }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let i: u64 = 0
+        let open = false
+        let last = ui.canvas.Pt.new(0.0, 0.0)
+        while i < shape.len() {
+            let b = shape.byte(i)
+            if b == ' ' { open = false; i += 1; continue }
+            if b == '(' {
+                let at = ui.canvas.Pt.new(grid_value(shape.byte(i + 1)) * u, grid_value(shape.byte(i + 2)) * u)
+                c.arc(at, grid_value(shape.byte(i + 3)) * u, 0.0, 6.2832, st)
+                i += 4
+                continue
+            }
+            if i + 1 >= shape.len() { break }
+            let p = ui.canvas.Pt.new(grid_value(b) * u, grid_value(shape.byte(i + 1)) * u)
+            if open { c.line(last, p, st) }
+            last = p
+            open = true
+            i += 2
+        }
+    }
+}
+
+/// `w` wide; the height follows.
+priv fn folder_icon(w: f32, k: Ink, mut v: ui.View<Msg>) {
+    let r = w * 0.1
+    let tab = v.style(ui.Style { bg: .Some(k.folder_tab), radii: .Some(ui.CornerRadii.new(r, r, 0.0, 0.0)) })
+    let body = v.style(ui.Style { bg: .Some(k.folder), radii: .Some(ui.CornerRadii.new(0.0, r, r, r)) })
+    v.col("icon", ui.Box { w: .Fixed(w), h: .Fixed(w * 0.78) }) { mut v =>
+        v.rect("tab", ui.Box { w: .Fixed(w * 0.45), h: .Fixed(w * 0.14), style: tab })
+        v.rect("body", ui.Box { w: .Fixed(w), h: .Fixed(w * 0.64), style: body })
+    }
+}
+
+/// What a file's icon says: its extension, if that is short enough to read.
+pub fn badge(name: str) -> str {
+    let ext = std.path.extension(name) ?? ""
+    if ext.is_empty() || ext.len() > 4 || name.len() == ext.len() + 1 { return "" }
+    for i in 0..ext.len() { if ext.byte(i) >= 128 { return "" } }
+    let up = std.text.upper(ext)
+    // DOCX is a DOC to everyone but the computer, and three letters stay readable.
+    if up.len() == 4 && up.ends_with("X") { up[0..3].clone() } else if up == "JPEG" { "JPG" } else { up }
+}
+
+/// A sheet of paper `h` tall with the file's extension on it.
+priv fn file_icon(name: str, h: f32, k: Ink, base: ui.Color, mut v: ui.View<Msg>) {
+    let w = h * 0.82
+    let page = v.style(ui.Style { bg: .Some(base), border: .Some(k.muted), border_w: if h > 40.0 { 1.5 } else { 1.0 }, radius: h * 0.12, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: h * 0.12 } })
+    let mark = badge(name)
+    let label = v.style(text_style(h * (if mark.len() > 3 { 0.27 } else { 0.32 }), ui.FACE_BOLD, k.mid))
+    v.col("icon", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .End, style: page }) { mut v =>
+        if !mark.is_empty() { v.text("ext", mark, label) }
+    }
+}

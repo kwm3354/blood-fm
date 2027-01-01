@@ -1,0 +1,26 @@
+/// How many things each folder on screen holds. Counted a few at a time, so a folder full of huge
+/// folders opens at once and the numbers follow.
+namespace fm.app
+
+priv fn count_key(a: App, e: fm.Entry) -> str { "${e.modified_ns} ${a.opts.show_hidden} ${std.path.join(a.hist.current, e.name)}" }
+
+/// Counts at most `most` more folders on screen. Returns whether some are left.
+priv fn count_some(mut a: App, most: u64) -> bool needs { std.sys.Fs } {
+    let (first, last) = a.on_screen()
+    let did: u64 = 0
+    for r in first..last {
+        let e: view fm.Entry = a.entries[a.rows[r]]
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let key = count_key(a, e)
+        if a.counts.contains(key) || a.unreadable.contains(key) { continue }
+        if did == most { return true }
+        did += 1
+        let names = try std.sys.Fs.list(std.path.join(a.hist.current, e.name))
+        let n: u64 = 0
+        // A folder that can't be read says nothing rather than "empty".
+        let .Ok(items) = names else { a.unreadable.insert(move key, true); continue }
+        for item in items { if a.opts.show_hidden || !fm.is_hidden(item.name) { n += 1 } }
+        a.counts.insert(move key, n)
+    }
+    false
+}

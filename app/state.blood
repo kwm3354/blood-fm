@@ -1,8 +1,6 @@
 /// What the window shows and what each action does. No drawing, so tests run it without a screen.
 namespace fm.app
 
-pub const ROW_H: f32 = 30.0
-
 @derive(Eq)
 pub enum Msg {
     Up
@@ -52,10 +50,53 @@ pub enum Msg {
     /// Another program dropped files here; they are in `App.incoming`.
     Dropped
     SetGrid { on: bool, view: Area }
+    /// Bigger or smaller tiles.
+    Zoom(i64)
+    OpenTab(str)
+    NewTab
+    PickTab(u64)
+    CloseTab(u64)
+    CloseThis
+    StepTab(i64)
+    MoveTab(i64)
+    ReopenTab
+    /// The middle button: a folder opens in a tab behind this one.
+    Aside(u64)
+    AsidePlace(u64)
+    /// A letter typed with no field open starts a search.
+    Type(str)
+    Find
+    EditPath
+    SubmitPath
+    Home
+    /// To the first or the last file.
+    Edge { end: bool, extend: bool }
+    /// Shows or hides the details of the chosen file.
+    Peek
+    Terminal
+    CopyPath
+    /// Takes the scroll bar at this height, or moves it there.
+    Grab(f32)
+    Ungrab
+    SideScroll(f32)
+    /// A click in the sidebar: opens a folder, mounts a disk.
+    Place(u64)
+    PlaceMenu { x: f32, y: f32, place: u64 }
+    Unmount(u64)
+    AddMark
+    /// An edit in the open path or name field.
+    Edit(ui.FieldChange)
+    Undo
+    Redo
+    /// Deletes the chosen files past the trash, after a question.
+    EraseNow
+    /// What to do with files whose names are taken.
+    Resolve(fm.Conflict)
+    DropMark(u64)
 }
 
 @derive(Copy)
-pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool }
+pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool, pub place: Option<u64> = .None }
 
 /// The open name prompt: a new folder, or a new name for `renaming`.
 pub struct Prompt {
@@ -65,7 +106,18 @@ pub struct Prompt {
 }
 
 /// The open question about deleting these trashed files for good.
-pub struct Confirm { pub names: Vec<str>, pub all: bool }
+pub struct Confirm {
+    pub names: Vec<str>
+    pub all: bool
+    /// Files outside the trash, by their full paths.
+    pub paths: Vec<str> = []
+}
+
+/// A paste that would meet files with the same names, waiting for an answer.
+pub struct Ask { pub spec: fm.JobSpec, pub clashes: Vec<fm.Clash> }
+
+@derive(Copy, Eq)
+pub enum Turn { None, Undo, Redo }
 
 /// A paste going on in another process, which reports into `dir`.
 pub struct Running {
@@ -94,6 +146,10 @@ pub struct Press {
 @derive(Copy, Eq)
 pub enum Onto { Nothing, Row(u64), Place(u64) }
 
+/// Where the window should put the keyboard next.
+@derive(Copy, Eq)
+pub enum Focus { Stay, Files, Prompt, Find, Path }
+
 /// Files being carried by the mouse, and what is under it.
 @derive(Copy)
 pub struct Carry { pub x: f32, pub y: f32, pub onto: Onto }
@@ -120,9 +176,50 @@ pub struct App {
     pub anchor: u64 = 0
     pub scroll: f32 = 0.0
     pub area: Area = Area { w: 856.0, h: 500.0 }
+    pub light: bool = false
+    pub tabs: Vec<Tab> = []
+    /// Which of `tabs` is open. Its slot is out of date until `stash`.
+    pub tab: u64 = 0
+    /// Folders of closed tabs, the last one on top.
+    pub closed: Vec<str> = []
+    /// The last tab was closed.
+    pub quit: bool = false
+    /// Day headings of a list sorted by date.
+    pub heads: Vec<Head> = []
+    /// The biggest file here, which a full size bar stands for.
+    pub heaviest: u64 = 0
+    /// An index into `TILES`.
+    pub zoom: u64 = 2
+    /// The details of the chosen file are open.
+    pub peek: bool = false
+    /// The search field is open in place of the path.
+    pub finding: bool = false
+    /// The path being typed.
+    pub typing: Option<str> = .None
+    pub focus: Focus = .Stay
+    /// See `count_some`.
+    pub counts: Map<str, u64> = Map.new()
+    pub unreadable: Map<str, bool> = Map.new()
+    /// How folders were left, see `keep_view`.
+    pub views: Vec<str> = []
+    pub views_changed: bool = false
+    /// How a folder never seen before looks.
+    pub plain_grid: bool = false
+    /// The scroll bar is held this far below the top of its thumb.
+    pub grab: Option<f32> = .None
+    pub side_scroll: f32 = 0.0
+    /// A folder waiting to be opened in a terminal.
+    pub terminal: Option<str> = .None
+    /// Text for the system clipboard.
+    pub text_out: Option<str> = .None
+    /// Disks waiting to be mounted or unmounted.
+    pub mount: Option<str> = .None
+    pub unmount: Option<str> = .None
+    /// The folder to bookmark, or to forget.
+    pub add_mark: Option<str> = .None
+    pub drop_mark: Option<str> = .None
     /// Tiles with previews instead of a list.
     pub grid: bool = false
-    pub grid_changed: bool = false
     pub thumbs: Map<str, Thumb> = Map.new()
     pub press: Option<Press> = .None
     pub carry: Option<Carry> = .None
@@ -143,9 +240,19 @@ pub struct App {
     pub launch: Option<str> = .None
     pub menu: Option<Menu> = .None
     pub prompt: Option<Prompt> = .None
-    /// Set when the prompt opens, so the window can put the caret in it.
-    pub focus_prompt: bool = false
     pub confirm: Option<Confirm> = .None
+    pub ask: Option<Ask> = .None
+    pub done: fm.UndoStack = fm.UndoStack.new()
+    /// The window should undo or redo the last step; it has the clock for that.
+    pub turn: Turn = .None
+    /// The status line this is about offers to undo.
+    pub offer: str = ""
+    /// The open folder could not be read; `status` says why.
+    pub unread: bool = false
+    /// The open path or name field, with its selection.
+    pub edit: ui.TextField = ui.TextField {}
+    /// Files waiting to be deleted for good.
+    pub wipe: Vec<str> = []
     /// A folder of erased files waiting to be removed from the disk.
     pub burn: str = ""
     /// Files waiting to go to the system trash.
@@ -163,11 +270,10 @@ pub struct App {
     pub jobs: Vec<Running> = []
 }
 
-pub fn App.new(move start: str) -> App { App { hist: fm.History.new(move start) } }
+pub fn App.new(move start: str) -> App { App { hist: fm.History.new(start.clone()), tabs: [Tab { hist: fm.History.new(move start) }] } }
 
 priv fn clamp_scroll(mut a: App) {
-    let l = lay(a.grid, a.area)
-    let most = l.lines(a.rows.len()).to_f32() * l.line_h - a.area.h
+    let most = a.full_h() - a.area.h
     if a.scroll > most { a.scroll = most }
     if a.scroll < 0.0 { a.scroll = 0.0 }
 }
@@ -176,7 +282,7 @@ priv fn clamp_scroll(mut a: App) {
 pub fn App.in_bin(a: App) -> bool { !a.bin.is_empty() && a.hist.current == a.bin }
 
 /// The trash or a folder in it is open: nothing can be put or renamed there.
-priv fn App.locked(a: App) -> bool { a.in_bin() || (!a.bin.is_empty() && a.hist.current.starts_with("${a.bin}/")) }
+pub fn App.locked(a: App) -> bool { a.in_bin() || (!a.bin.is_empty() && a.hist.current.starts_with("${a.bin}/")) }
 
 priv fn say_locked(mut a: App) { a.status = a.lang.say("В корзине так нельзя. Сначала восстановите файл", "Not in the trash. Restore the file first") }
 
@@ -185,6 +291,9 @@ priv fn relist(mut a: App) {
     let opts = a.opts
     if a.in_bin() { opts.show_hidden = true }
     a.rows = fm.visible(a.entries, a.filter, opts)
+    a.heads = day_heads(a)
+    a.heaviest = 0
+    for r in a.rows { if a.entries[r].kind != std.sys.FileKind.Dir { a.heaviest = std.num.max(a.heaviest, a.entries[r].size) } }
     mark_none(mut a)
     clamp_scroll(mut a)
 }
@@ -220,14 +329,14 @@ priv fn mark_to(mut a: App, row: u64) {
     a.selected = .Some(row)
 }
 
-priv fn App.dir_time(a: App) -> i64 needs { std.sys.Fs } {
+pub fn App.dir_time(a: App) -> i64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(a.hist.current)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
 }
 
 /// Rereads the folder if it has changed, but never while the mouse button is down: rows would move
 /// from under the pointer.
 pub fn App.catch_up(mut a: App) needs { std.sys.Fs } {
-    if a.stale && a.press is .None { a.reload() }
+    if a.stale && a.press is .None && a.grab is .None { a.reload() }
 }
 
 /// For a change that came after the folder was read but before anyone watched it.
@@ -237,7 +346,7 @@ pub fn App.check(mut a: App) needs { std.sys.Fs } {
 
 pub fn App.name_at(a: App, row: u64) -> str { if row < a.rows.len() { a.entries[a.rows[row]].name.clone() } else { "" } }
 
-priv fn App.row_named(a: App, name: str) -> Option<u64> {
+pub fn App.row_named(a: App, name: str) -> Option<u64> {
     if name.is_empty() { return .None }
     for r in 0..a.rows.len() { if a.entries[a.rows[r]].name == name { return .Some(r) } }
     .None
@@ -247,11 +356,12 @@ priv fn App.row_named(a: App, name: str) -> Option<u64> {
 pub fn App.load(mut a: App) needs { std.sys.Fs } {
     a.status = ""
     a.stale = false
+    a.unread = false
     a.read_at = a.dir_time()
     a.entries = try { fm.read_dir(a.hist.current)? } catch {
         std.sys.IoError { kind, .. } => {
             // The trash folder appears with the first deleted file.
-            if !(a.in_bin() && kind is .NotFound) { a.status = a.lang.say("Не удалось открыть папку: ${kind.message()}", "Can't open the folder: ${kind.message()}") }
+            if !(a.in_bin() && kind is .NotFound) { a.unread = true; a.status = a.lang.say("Не удалось открыть папку: ${fm.explain(kind, a.lang)}", "Can't open the folder: ${fm.explain(kind, a.lang)}") }
             []
         }
     }
@@ -266,11 +376,10 @@ pub fn App.reload(mut a: App) needs { std.sys.Fs } {
     }
     let cursor = if a.selected is .Some(r) { a.name_at(r) } else { "" }
     let anchor = a.name_at(a.anchor)
-    let old = lay(a.grid, a.area)
-    let line = (a.scroll / old.line_h).to_u64()
+    let first = a.on_screen().0
     // At the very top new files should show up, so nothing holds the list there.
-    let top = if a.scroll > 0.0 { a.name_at(line * old.cols) } else { "" }
-    let within = a.scroll - line.to_f32() * old.line_h
+    let top = if a.scroll > 0.0 { a.name_at(first) } else { "" }
+    let within = a.scroll - a.y_of(first)
     let note = a.status.clone()
     a.load()
     if a.status.is_empty() { a.status = move note }
@@ -286,15 +395,18 @@ pub fn App.reload(mut a: App) needs { std.sys.Fs } {
         if a.row_named(anchor) is .Some(from) { a.anchor = from }
     }
     if a.row_named(top) is .Some(r) {
-        let l = lay(a.grid, a.area)
-        a.scroll = (r / l.cols).to_f32() * l.line_h + within
+        a.scroll = a.y_of(r) + within
         clamp_scroll(mut a)
     }
 }
 
 priv fn arrive(mut a: App) needs { std.sys.Fs } {
     a.filter = ""
+    a.finding = false
+    a.typing = .None
     a.scroll = 0.0
+    a.focus = .Files
+    use_view(mut a)
     a.load()
 }
 
@@ -307,7 +419,7 @@ pub fn App.picked_paths(a: App) -> Vec<str> {
     move out
 }
 
-priv fn App.picked_names(a: App) -> Vec<str> {
+pub fn App.picked_names(a: App) -> Vec<str> {
     let out: Vec<str> = []
     for row in 0..a.rows.len() { if a.marks[row] { out.push(a.entries[a.rows[row]].name.clone()) } }
     move out
@@ -336,6 +448,7 @@ priv fn restore(mut a: App) needs { std.sys.Fs } {
 
 priv fn erase(mut a: App) needs { std.sys.Fs } {
     let .Some(c) = std.mem.replace(mut a.confirm, .None) else { return }
+    if !c.paths.is_empty() { a.wipe = c.paths.clone(); return }
     if !a.in_bin() { return }
     let r = fm.expunge(a.bin, c.names)
     a.burn = r.dir.clone()
@@ -391,9 +504,11 @@ priv fn step(mut a: App, by: i64, extend: bool) {
 
 /// Scrolls just enough to show `row`.
 priv fn reveal(mut a: App, row: u64) {
-    let l = lay(a.grid, a.area)
-    let top = (row / l.cols).to_f32() * l.line_h
-    if top < a.scroll { a.scroll = top }
+    let l = a.lay()
+    let top = a.y_of(row)
+    // The heading above comes into view with its first row.
+    let head = if a.heads_to(row) > 0 && a.heads[a.heads_to(row) - 1].row == row { DAY_H } else { 0.0 }
+    if top - head < a.scroll { a.scroll = top - head }
     if top + l.line_h > a.scroll + a.area.h { a.scroll = top + l.line_h - a.area.h }
 }
 
@@ -407,19 +522,64 @@ priv fn take(mut a: App, cutting: bool) {
     a.clip_out = .Some(file_list_text(a.clip, cutting))
 }
 
+/// Where a file name ends and its extension begins. `.bashrc` is all name.
+priv fn stem_len(name: str) -> u64 {
+    let at = name.len()
+    for i in 1..name.len() { if name.byte(i) == 46 { at = i } }
+    if at > 4 && name[0..at].ends_with(".tar") { at -= 4 }
+    at
+}
+
+/// Whether one of the chosen entries is a folder.
+priv fn App.picked_entry_is_dir(a: App) -> bool {
+    for row in 0..a.rows.len() { if a.marks[row] && a.entries[a.rows[row]].kind == std.sys.FileKind.Dir { return true } }
+    false
+}
+
+/// Puts `text` into the field with its first `chosen` bytes selected, so typing replaces them.
+priv fn edit_text(mut a: App, text: str, chosen: u64) {
+    a.edit.set(text)
+    a.edit.select(0, chosen)
+}
+
+/// Starts a copy or a move, or first asks about names that are taken.
+priv fn begin(mut a: App, move spec: fm.JobSpec) needs { std.sys.Fs } {
+    let taken = fm.clashes(spec.paths, spec.into)
+    if taken.is_empty() { a.start = .Some(move spec) } else { a.ask = .Some(Ask { spec: move spec, clashes: move taken }) }
+}
+
+priv fn resolve(mut a: App, how: fm.Conflict) {
+    let .Some(q) = std.mem.replace(mut a.ask, .None) else { return }
+    let spec = fm.JobSpec { paths: q.spec.paths.clone(), into: q.spec.into.clone(), moving: q.spec.moving, on_conflict: how }
+    // Replacing a folder whole would lose what only the old one has.
+    spec.merge = how == fm.Conflict.Replace
+    a.start = .Some(move spec)
+}
+
 /// Hands the clipboard's files to a new job; a cut list can be pasted once.
-priv fn paste(mut a: App) {
+priv fn paste(mut a: App) needs { std.sys.Fs } {
     if a.clip.is_empty() {
         a.status = a.lang.say("В буфере обмена нет файлов", "No files on the clipboard")
         return
     }
     a.status = ""
-    a.start = .Some(fm.JobSpec { paths: a.clip.clone(), into: a.hist.current.clone(), moving: a.cutting })
+    let spec = fm.JobSpec { paths: a.clip.clone(), into: a.hist.current.clone(), moving: a.cutting }
+    begin(mut a, move spec)
     if a.cutting {
         a.clip = []
         a.cutting = false
         a.clip_out = .Some("")
     }
+}
+
+/// The scroll bar was pressed or dragged to `y` from the top of the files.
+priv fn grab(mut a: App, y: f32) {
+    let .Some((top, h)) = a.thumb() else { return }
+    // Pressing beside the thumb brings its middle there.
+    let hold = if a.grab is .Some(g) { g } else if y >= top && y <= top + h { y - top } else { h / 2.0 }
+    a.grab = .Some(hold)
+    a.scroll = (y - hold) / (a.area.h - h) * (a.full_h() - a.area.h)
+    clamp_scroll(mut a)
 }
 
 /// The pointer moved with the button down.
@@ -438,10 +598,9 @@ priv fn drag(mut a: App, x: f32, y: f32) {
         return
     }
     let b = a.band_to(p, x, y)
-    let l = lay(a.grid, a.area)
     mark_none(mut a)
     for row in 0..a.rows.len() {
-        if b.covers(row, l) {
+        if a.covered(b, row) {
             if a.picked == 0 { a.anchor = row }
             mark(mut a, row, true)
             a.selected = .Some(row)
@@ -451,7 +610,7 @@ priv fn drag(mut a: App, x: f32, y: f32) {
 }
 
 /// The folder files would land in if let go at a window point.
-priv fn App.onto(a: App, x: f32, y: f32) -> Onto {
+pub fn App.onto(a: App, x: f32, y: f32) -> Onto {
     if a.place_at(x, y) is .Some(i) { return .Place(i) }
     if a.row_at(x, y) is .Some(row) {
         // A folder can't be dropped on itself.
@@ -460,13 +619,13 @@ priv fn App.onto(a: App, x: f32, y: f32) -> Onto {
     .Nothing
 }
 
-priv fn App.carry_ours(a: App) -> bool { a.press is .Some(_) }
+pub fn App.carry_ours(a: App) -> bool { a.press is .Some(_) }
 
-priv fn App.folder_of(a: App, onto: Onto) -> Option<str> {
+pub fn App.folder_of(a: App, onto: Onto) -> Option<str> {
     match onto {
         .Nothing => .None
         .Row(row) => .Some(std.path.join(a.hist.current, a.entries[a.rows[row]].name))
-        .Place(i) => .Some(a.places[i].path.clone())
+        .Place(i) => if a.places[i].path.is_empty() { .None } else { .Some(a.places[i].path.clone()) }
     }
 }
 
@@ -477,6 +636,7 @@ priv fn release(mut a: App, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
     a.press = .None
     a.carry = .None
     a.band = .None
+    a.focus = .Files
     if !p.moved {
         if p.narrow && p.row is .Some(row) { mark_only(mut a, row) }
         return
@@ -491,7 +651,7 @@ priv fn release(mut a: App, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
     }
     // Like other file managers: a move on one disk, a copy to another.
     let moving = !copy && fm.same_disk(paths[0], into)
-    a.start = .Some(fm.JobSpec { paths: move paths, into: move into, moving })
+    begin(mut a, fm.JobSpec { paths: move paths, into: move into, moving })
 }
 
 priv fn press(mut a: App, x: f32, y: f32, row: Option<u64>, extend: bool, toggle: bool) {
@@ -511,7 +671,7 @@ priv fn press(mut a: App, x: f32, y: f32, row: Option<u64>, extend: bool, toggle
         else if was && a.picked > 1 { p.narrow = true }
         else { mark_only(mut a, r) }
         // In a list only the name is a handle, so the rest of the row can start a rectangle.
-        let name_w = std.text.char_count(a.entries[a.rows[r]].name).to_f32() * 8.0 + 66.0
+        let name_w = std.text.char_count(a.entries[a.rows[r]].name).to_f32() * 8.0 + 62.0
         p.carries = a.marks[r] && (a.grid || was || x < SIDE_W + LIST_PAD + name_w)
     } else if !extend && !toggle {
         mark_none(mut a)
@@ -545,7 +705,11 @@ priv fn poll(mut a: App) needs { std.sys.Fs } {
             continue
         }
         a.status = job_result(job.seen, job.moving, a.lang)
-        for name in ["job", "progress", "cancel"] { let _ = try std.sys.Fs.remove(std.path.join(job.dir, name)) }
+        if fm.pasted_step(std.sys.Fs.read_text(std.path.join(job.dir, "made")) ?? "") is .Some(s) {
+            a.done.push(move s)
+            a.offer = a.status.clone()
+        }
+        for name in ["job", "progress", "cancel", "made"] { let _ = try std.sys.Fs.remove(std.path.join(job.dir, name)) }
         let _ = try std.sys.Fs.remove(job.dir)
         changed = true
     }
@@ -596,7 +760,10 @@ priv fn submit(mut a: App) needs { std.sys.Fs } {
     let name = p.text.trim()
     let problem = name_problem(name, a.lang)
     if problem.is_empty() { problem = apply_name(a.hist.current, name, p.renaming, a.lang) }
-    if !problem.is_empty() {
+    if problem.is_empty() {
+        let made = std.path.join(a.hist.current, name)
+        if p.renaming is .Some(from) { if from != made { a.done.push(fm.renamed_step(from, made)) } } else { a.done.push(.MadeFolder { path: move made }) }
+    } else {
         a.prompt = .Some(Prompt { error: move problem, text: p.text.clone(), renaming: p.renaming.clone() })
         return
     }
@@ -677,9 +844,12 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             relist(mut a)
         }
         .Sort(key) => {
-            a.opts.descending = a.opts.key == key && !a.opts.descending
+            // Dates and sizes are more useful from the big end.
+            a.opts.descending = if a.opts.key == key { !a.opts.descending } else { key == fm.SortKey.Modified || key == fm.SortKey.Size }
             a.opts.key = key
+            a.scroll = 0.0
             relist(mut a)
+            keep_view(mut a)
         }
         .ToggleHidden => {
             a.opts.show_hidden = !a.opts.show_hidden
@@ -701,20 +871,35 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         .Dismiss => {
             a.prompt = .None
             a.confirm = .None
+            a.ask = .None
+            a.typing = .None
+            a.focus = .Files
+            if a.finding {
+                a.finding = false
+                a.filter = ""
+                a.scroll = 0.0
+                relist(mut a)
+            }
         }
         .NewFolder => {
             if a.locked() { say_locked(mut a); return }
-            a.prompt = .Some(Prompt { text: a.lang.say("Новая папка", "New folder") })
-            a.focus_prompt = true
+            let name = a.lang.say("Новая папка", "New folder")
+            edit_text(mut a, name, name.len())
+            a.prompt = .Some(Prompt { text: name.clone() })
+            a.focus = .Prompt
         }
         .Rename => {
             if a.locked() { say_locked(mut a); return }
             let .Some(path) = a.selected_path() else { return }
-            a.prompt = .Some(Prompt { text: std.path.file_name(path) ?? "", renaming: .Some(path.clone()) })
-            a.focus_prompt = true
+            let name = (std.path.file_name(path) ?? "").clone()
+            let is_dir = a.picked_entry_is_dir()
+            edit_text(mut a, name, if is_dir { name.len() } else { stem_len(name) })
+            a.prompt = .Some(Prompt { text: move name, renaming: .Some(path.clone()) })
+            a.focus = .Prompt
         }
         .Name(text) => {
             let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
+            a.edit.set(text)
             a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() })
         }
         .SubmitName => submit(mut a)
@@ -748,22 +933,123 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             if got.paths.is_empty() { return }
             let into = a.folder_of(a.onto(got.x, got.y)) ?? a.hist.current.clone()
             if into == a.bin || (a.locked() && into == a.hist.current) { say_locked(mut a); return }
-            a.start = .Some(fm.JobSpec { paths: got.paths.clone(), into: move into, moving: false })
+            begin(mut a, fm.JobSpec { paths: got.paths.clone(), into: move into, moving: false })
         }
         .SetGrid { on, view } => {
             a.area = view
+            let was = a.grid
             a.grid = on
-            a.grid_changed = true
+            // The column titles come and go with the list.
+            a.area.h = std.num.max(ROW_H, a.area.h + (if was == on { 0.0 } else if on { HEAD_H } else { -HEAD_H }))
             a.scroll = 0.0
             // Only scrolls to the chosen files; which ones are chosen stays the same.
             if a.selected is .Some(row) { reveal(mut a, row) }
             clamp_scroll(mut a)
+            keep_view(mut a)
         }
         .CancelJobs => cancel_jobs(a)
+        .Zoom(by) => {
+            if !a.grid { return }
+            a.zoom = std.num.clamp(a.zoom.to_i64() + by, 0, TILES.len.to_i64() - 1).to_u64()
+            if a.selected is .Some(row) { reveal(mut a, row) }
+            clamp_scroll(mut a)
+        }
+        .OpenTab(path) => open_tab(mut a, path, true)
+        .NewTab => open_tab(mut a, a.hist.current.clone(), true)
+        .PickTab(i) => pick_tab(mut a, i)
+        .CloseTab(i) => close_tab(mut a, i)
+        .CloseThis => close_tab(mut a, a.tab)
+        .StepTab(by) => step_tab(mut a, by)
+        .MoveTab(by) => move_tab(mut a, by)
+        .ReopenTab => reopen_tab(mut a)
+        .Aside(row) => {
+            if row >= a.rows.len() { return }
+            let path = std.path.join(a.hist.current, a.entries[a.rows[row]].name)
+            if (try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }) == std.sys.FileKind.Dir { open_tab(mut a, path, false) }
+        }
+        .AsidePlace(i) => if i < a.places.len() && !a.places[i].path.is_empty() { open_tab(mut a, a.places[i].path.clone(), false) }
+        .Type(text) => {
+            a.finding = true
+            a.focus = .Find
+            a.filter = "${a.filter}$text"
+            a.scroll = 0.0
+            relist(mut a)
+        }
+        .Find => {
+            a.finding = true
+            a.typing = .None
+            a.focus = .Find
+        }
+        .EditPath => {
+            let here = a.hist.current.clone()
+            edit_text(mut a, here, here.len())
+            a.typing = .Some(move here)
+            a.focus = .Path
+        }
+        .Edit(change) => {
+            let _ = a.edit.apply_change(change)
+            let text = a.edit.value.clone()
+            if a.prompt is .Some(p) { a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() }) }
+            else if a.typing is .Some(_) { a.typing = .Some(move text) }
+        }
+        .SubmitPath => {
+            let .Some(text) = a.typing else { return }
+            let path = typed_path(text, a.home, a.hist.current)
+            let kind = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
+            if kind == std.sys.FileKind.Dir {
+                a.hist.go(move path)
+                arrive(mut a)
+            } else if kind == std.sys.FileKind.File {
+                let name = std.path.file_name(path) ?? ""
+                a.hist.go(std.path.parent(path) ?? "/")
+                arrive(mut a)
+                select_name(mut a, name)
+            } else { a.status = a.lang.say("Такой папки нет: $path", "No such folder: $path") }
+        }
+        .Home => {
+            a.hist.go(a.home.clone())
+            arrive(mut a)
+        }
+        .Edge { end, extend } => step(mut a, if end { a.rows.len().to_i64() } else { -a.rows.len().to_i64() }, extend)
+        .Peek => {
+            a.peek = !a.peek
+            a.area.w = std.num.max(1.0, a.area.w + (if a.peek { -PANE_W } else { PANE_W }))
+            clamp_scroll(mut a)
+        }
+        .Terminal => a.terminal = .Some(a.hist.current.clone())
+        .CopyPath => {
+            let paths = a.picked_paths()
+            a.text_out = .Some(if paths.is_empty() { a.hist.current.clone() } else { std.text.join(paths, "\n") })
+            a.status = a.lang.say("Путь скопирован", "Path copied")
+        }
+        .Grab(y) => grab(mut a, y)
+        .Ungrab => a.grab = .None
+        .SideScroll(dy) => a.side_scroll = std.num.clamp(a.side_scroll + dy, 0.0, a.side_most())
+        .Place(i) => {
+            if i >= a.places.len() { return }
+            if a.places[i].path.is_empty() {
+                a.status = a.lang.say("Подключаю: ${a.places[i].name}…", "Mounting ${a.places[i].name}…")
+                a.mount = .Some(a.places[i].device.clone())
+                return
+            }
+            a.hist.go(a.places[i].path.clone())
+            arrive(mut a)
+        }
+        .PlaceMenu { x, y, place } => if place < a.places.len() { a.menu = .Some(Menu { x, y, on_file: false, many: false, place: .Some(place) }) }
+        .Unmount(i) => if i < a.places.len() { a.unmount = .Some(a.places[i].device.clone()) }
+        .Undo => a.turn = .Undo
+        .Redo => a.turn = .Redo
+        .EraseNow => {
+            if a.picked == 0 { return }
+            a.confirm = .Some(if a.in_bin() { Confirm { names: a.picked_names(), all: false } } else { Confirm { names: a.picked_names(), all: false, paths: a.picked_paths() } })
+        }
+        .Resolve(how) => resolve(mut a, how)
+        .AddMark => a.add_mark = .Some(a.selected_path() ?? a.hist.current.clone())
+        .DropMark(i) => if i < a.places.len() { a.drop_mark = .Some(a.places[i].path.clone()) }
     }
 }
 
-/// `1536` is `1.5 КБ`.
+/// `1536` is `1,5 КБ`.
 pub fn human_size(n: u64, lang: fm.Lang) -> str {
     let units: [str; 5] = if lang == fm.Lang.Ru { ["Б", "КБ", "МБ", "ГБ", "ТБ"] } else { ["B", "KB", "MB", "GB", "TB"] }
     let unit: u64 = 0
@@ -775,5 +1061,5 @@ pub fn human_size(n: u64, lang: fm.Lang) -> str {
         unit += 1
     }
     if unit == 0 || whole >= 100 { return "$whole ${units[unit]}" }
-    "$whole.${rest * 10 / 1024} ${units[unit]}"
+    "$whole${if lang == fm.Lang.Ru { "," } else { "." }}${rest * 10 / 1024} ${units[unit]}"
 }

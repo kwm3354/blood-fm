@@ -92,9 +92,10 @@ pub fn TextField.release(mut f: TextField) { f.pointer.down = false }
 
 /// Positions are UTF-8 bytes in the last committed value. The platform owns
 /// transient composition. A committed replacement is one undoable edit.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum FieldOperation { Select, Type, Commit, Paste, Backspace, ForwardDelete, Cut, Undo, Redo }
 
+@derive(Eq)
 pub struct FieldChange {
     operation: FieldOperation
     selection: ui.doc.Selection

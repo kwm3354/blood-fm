@@ -196,9 +196,9 @@ UiText *ui_text_create(float scale) {
         return NULL;
     }
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
-    for (uint32_t w = 0; w < 4; w++) fc_find_family("sans-serif", fc_weight(w), false, &t->faces[w]);
+    for (uint32_t w = 0; w < 4; w++) fc_find_family(UI_SANS, fc_weight(w), false, &t->faces[w]);
     fc_find_family("monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_MONO]);
-    fc_find_family("sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
+    fc_find_family(UI_SANS, FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
     fc_find_family("monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_TABULAR_MONO]);
     if (!fc_find_family("DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
         !fc_find_family("Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {

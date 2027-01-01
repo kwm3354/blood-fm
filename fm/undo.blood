@@ -1,0 +1,427 @@
+/// Taking back what was done, and doing it again. Nothing here deletes a file or writes over one:
+/// copies go to the trash, and anything that changed or whose place is taken is left alone.
+namespace fm
+
+/// What a file, or everything in a folder, looked like. A zero `mark` means nobody could tell.
+@derive(Copy, Eq)
+pub struct Stamp { pub size: u64 = 0, pub mark: u64 = 0 }
+
+/// `Fresh` took a free name, `Replaced` took the place of a file that is gone for good, and `Merged`
+/// is a folder whose contents joined another and are listed on their own.
+@derive(Copy, Eq)
+pub enum How { Fresh, Replaced, Merged }
+
+pub struct Made { pub from: str, pub to: str, pub how: How, pub stamp: Stamp }
+
+/// A file as it was when it went to the trash.
+pub struct Thrown { pub path: str, pub stamp: Stamp }
+
+/// One thing that can be undone.
+pub enum Step {
+    Pasted { moved: bool, made: Vec<Made> }
+    Renamed { from: str, to: str, stamp: Stamp }
+    MadeFolder { path: str }
+    Trashed { items: Vec<Thrown> }
+}
+
+/// `text` says what was done and `problem` what wasn't; after a partial success both are there.
+/// The window must send `to_trash` to the trash. `step` is the part that was done, for the way back.
+pub struct Undone {
+    pub text: str = ""
+    pub problem: str = ""
+    pub to_trash: Vec<str> = []
+    pub step: Option<Step> = .None
+}
+
+priv fn add_to_stamp(path: str, name: str, mut size: u64, mut h: std.hash.Xxh64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind != std.sys.FileKind.Dir {
+        size += st.len
+        let line = "f${name.len()} $name ${st.len} ${st.modified.ns}\n"
+        h.update(line)
+        return
+    }
+    // A folder's own time changes with every thumbnail or hidden file; its contents say enough.
+    let items = std.sys.Fs.list(path)?
+    let line = "d${name.len()} $name ${items.len()}\n"
+    h.update(line)
+    for item in items { add_to_stamp(std.path.join(path, item.name), item.name, mut size, mut h)? }
+}
+
+/// Sizes and times of everything at `path`. Its own name doesn't count, so a move changes nothing.
+pub fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    let size: u64 = 0
+    let h = std.hash.Xxh64.new(0)
+    try { add_to_stamp(path, "", mut size, mut h)? } catch { std.sys.IoError { .. } => return Stamp {} }
+    Stamp { size, mark: h.finish() }
+}
+
+/// The same for a file, but only the identity of a folder: looking inside may take long, and
+/// renaming or trashing it carries along whatever is there.
+pub fn quick_stamp(path: str) -> Stamp needs { std.sys.Fs } {
+    let meta = try std.sys.Fs.stat(path)
+    let .Ok(st) = meta else { return Stamp {} }
+    if st.kind != std.sys.FileKind.Dir { return stamp_of(path) }
+    Stamp { size: st.dev, mark: st.inode }
+}
+
+priv fn is_same(now: Stamp, then: Stamp) -> bool { then.mark != 0 && now == then }
+
+priv fn how_word(h: How) -> str { match h { .Fresh => "fresh", .Replaced => "replaced", .Merged => "merged" } }
+
+/// A heading with the number of lines, then a line for each. Paths are percent-encoded, so spaces
+/// and newlines in them can't be taken for ours.
+fn made_text(made: Vec<Made>, moved: bool) -> str {
+    let out = "${if moved { "moved" } else { "copied" }} ${made.len()}\n"
+    for m in made {
+        out.push("${how_word(m.how)} ${m.stamp.size} ${m.stamp.mark} ")
+        std.enc.push_percent(mut out, m.from, .Path)
+        out.push(" ")
+        std.enc.push_percent(mut out, m.to, .Path)
+        out.push("\n")
+    }
+    move out
+}
+
+priv fn parse_made(line: str) -> Made fails { std.Malformed, std.Overflow } {
+    let w = line.split(" ")
+    if w.len() != 5 { fail std.Malformed { at: 0 } }
+    let how: How = if w[0] == "fresh" { .Fresh } else if w[0] == "replaced" { .Replaced } else if w[0] == "merged" { .Merged } else { fail std.Malformed { at: 0 } }
+    let out = Made { from: "", to: "", how, stamp: Stamp { size: std.num.parse_u64(w[1])?, mark: std.num.parse_u64(w[2])? } }
+    std.enc.push_percent_decode(mut out.from, w[3])?
+    std.enc.push_percent_decode(mut out.to, w[4])?
+    move out
+}
+
+/// Reads a job's `made` file. Nothing when the job created nothing or the file is damaged: a wrong
+/// path is worse than no undo.
+pub fn pasted_step(text: str) -> Option<Step> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let head = lines[0].split(" ")
+    if head.len() != 2 || (head[0] != "moved" && head[0] != "copied") { return .None }
+    let count = std.num.parse_u64(head[1]) ?? 0
+    if count == 0 || lines.len() != count + 1 { return .None }
+    let made: Vec<Made> = []
+    for i in 1..lines.len() {
+        try { made.push(parse_made(lines[i])?) } catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+    }
+    let moved = head[0] == "moved"
+    // Folders met each other and everything in them was skipped.
+    if !moved && made.all({ m => m.how == How.Merged }) { return .None }
+    .Some(.Pasted { moved, made: move made })
+}
+
+/// For a rename that has just been done.
+pub fn renamed_step(from: str, to: str) -> Step needs { std.sys.Fs } {
+    .Renamed { from: from.clone(), to: to.clone(), stamp: quick_stamp(to) }
+}
+
+/// Must be called before the files go to the trash, while they can still be looked at.
+pub fn trashed_step(paths: Vec<str>) -> Step needs { std.sys.Fs } {
+    let items: Vec<Thrown> = []
+    for p in paths { items.push(Thrown { path: p.clone(), stamp: quick_stamp(p) }) }
+    .Trashed { items: move items }
+}
+
+priv fn named(path: str, what: str) -> str { "${(std.path.file_name(path) ?? path.clone()).replace("\n", " ")}: $what" }
+
+priv fn say_gone(lang: Lang) -> str { lang.say("файла уже нет на месте", "it is no longer there") }
+
+priv fn say_changed(lang: Lang) -> str { lang.say("файл с тех пор изменился", "it has changed since") }
+
+priv fn say_taken(lang: Lang) -> str { lang.say("имя уже занято", "the name is taken") }
+
+/// Why the file at `path` isn't the one remembered, or empty text.
+priv fn mismatch(path: str, now: Stamp, then: Stamp, lang: Lang) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return say_gone(lang) }
+    if is_same(now, then) { "" } else { say_changed(lang) }
+}
+
+/// Moves to a free name, also between disks. Returns what went wrong, or empty text.
+priv fn carry(from: str, to: str, mut j: Job) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        if std.sys.Fs.exists(to)? { return say_taken(j.lang) }
+        move_new(from, to, mut j)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => explain(kind, j.lang)
+        NotCopyable { .. } => j.lang.say("такой объект нельзя скопировать", "this kind of file can't be copied")
+        NotSame { .. } => j.lang.say("копия не совпала, оригинал не тронут", "the copy didn't match, the original is untouched")
+        WrongKind { .. } => say_taken(j.lang)
+        Canceled {} => j.lang.say("отменено", "canceled")
+    }
+}
+
+/// Copies leave through the trash. One that replaced a file stays: taking it away would leave
+/// nothing under that name.
+priv fn undo_copy(made: Vec<Made>, lang: Lang) -> Undone needs { std.sys.Fs } {
+    let out = Undone {}
+    let done: Vec<Made> = []
+    let stuck: u64 = 0
+    for m in made {
+        if m.how == How.Merged { continue }
+        if m.how == How.Replaced { stuck += 1; continue }
+        let why = mismatch(m.to, stamp_of(m.to), m.stamp, lang)
+        if !why.is_empty() {
+            out.problem = named(m.to, why)
+            continue
+        }
+        out.to_trash.push(m.to.clone())
+        done.push(m.clone())
+    }
+    if out.problem.is_empty() && stuck > 0 {
+        out.problem = lang.say("Заменённые файлы не вернуть, новые оставлены на месте: $stuck", "Replaced files can't be brought back, the new ones stay: $stuck")
+    }
+    if done.is_empty() { return move out }
+    out.text = lang.say("Копирование отменено, копии в корзине: ${done.len()}", "Copying undone, copies in the trash: ${done.len()}")
+    out.step = .Some(.Pasted { moved: false, made: move done })
+    move out
+}
+
+/// Goes backwards, so a folder is refilled before anything is decided about the folder above it.
+priv fn undo_move(made: Vec<Made>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    let out = Undone {}
+    let done: Vec<Made> = []
+    let lost: u64 = 0
+    // Folders that went away when a merge emptied them. Asked first: files going back remake them.
+    let emptied: Vec<bool> = []
+    for m in made { emptied.push(m.how == How.Merged && !(std.sys.Fs.exists(m.from) ?? true)) }
+    for k in 0..made.len() {
+        let at = made.len() - 1 - k
+        let m = made[at].clone()
+        if m.how == How.Merged {
+            if !emptied[at] { continue }
+            let back = try std.sys.Fs.make_dir_all(m.from)
+            if back is .Ok(_) { done.push(move m) }
+            continue
+        }
+        let why = mismatch(m.to, stamp_of(m.to), m.stamp, j.lang)
+        if why.is_empty() && (std.sys.Fs.exists(m.from) ?? true) { why = say_taken(j.lang) }
+        if why.is_empty() {
+            if std.path.parent_view(m.from) is .Some(up) { let _ = try std.sys.Fs.make_dir_all(up.to_owned()) }
+            why = carry(m.to, m.from, mut j)
+        }
+        if !why.is_empty() {
+            out.problem = named(m.to, why)
+            continue
+        }
+        if m.how == How.Replaced { lost += 1 }
+        // Another disk may keep times less exactly. Nothing is under the old name now.
+        m.stamp = stamp_of(m.from)
+        m.how = .Fresh
+        done.push(move m)
+    }
+    if out.problem.is_empty() && lost > 0 {
+        out.problem = j.lang.say("Файлы, которые были заменены, не вернуть: $lost", "Files that were replaced can't be brought back: $lost")
+    }
+    if done.is_empty() { return move out }
+    out.text = j.lang.say("Перемещение отменено: ${done.len()}", "Move undone: ${done.len()}")
+    out.step = .Some(.Pasted { moved: true, made: backwards(done) })
+    move out
+}
+
+priv fn backwards(made: Vec<Made>) -> Vec<Made> {
+    let out: Vec<Made> = []
+    for k in 0..made.len() { out.push(made[made.len() - 1 - k].clone()) }
+    move out
+}
+
+priv fn redo_move(made: Vec<Made>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    let out = Undone {}
+    let done: Vec<Made> = []
+    for old in made {
+        let m = old.clone()
+        if m.how != How.Merged {
+            let why = mismatch(m.from, stamp_of(m.from), m.stamp, j.lang)
+            if why.is_empty() { why = carry(m.from, m.to, mut j) }
+            if !why.is_empty() {
+                out.problem = named(m.from, why)
+                continue
+            }
+            m.stamp = stamp_of(m.to)
+        }
+        done.push(move m)
+    }
+    for m in backwards(made) {
+        // Only an empty folder can be removed this way.
+        if m.how == How.Merged && (is_dir(m.from) ?? false) { let _ = try std.sys.Fs.remove(m.from) }
+    }
+    if done.is_empty() { return move out }
+    out.text = j.lang.say("Снова перемещено: ${done.len()}", "Moved again: ${done.len()}")
+    out.step = .Some(.Pasted { moved: true, made: move done })
+    move out
+}
+
+/// A note in the trash: the file's name there, where it came from and when.
+priv struct Note { name: str, origin: str, date: str }
+
+priv fn read_notes(bin: str) -> Vec<Note> needs { std.sys.Fs } {
+    let out: Vec<Note> = []
+    let info = beside(bin, "info")
+    let listed = try std.sys.Fs.list(info)
+    let .Ok(items) = listed else { return move out }
+    for item in items {
+        if !item.name.ends_with(".trashinfo") { continue }
+        let text = std.sys.Fs.read_text(std.path.join(info, item.name)) ?? ""
+        let .Some(origin) = trash_origin(text) else { continue }
+        let date = ""
+        for line in text.lines() { if line.starts_with("DeletionDate=") { date = line.trim() } }
+        out.push(Note { name: item.name[0..item.name.len() - 10].clone(), origin: move origin, date: move date })
+    }
+    move out
+}
+
+/// The name in the trash of the very file that was at `path`, the latest if there are several.
+priv fn find_thrown(notes: Vec<Note>, bin: str, path: str, then: Stamp, whole: bool) -> Option<str> needs { std.sys.Fs } {
+    let name = ""
+    let date = ""
+    for n in notes {
+        if n.origin != path || (!name.is_empty() && n.date < date) { continue }
+        let at = std.path.join(bin, n.name)
+        if !is_same(if whole { stamp_of(at) } else { quick_stamp(at) }, then) { continue }
+        name = n.name.clone()
+        date = n.date.clone()
+    }
+    if name.is_empty() { .None } else { .Some(move name) }
+}
+
+/// Takes one file out of the trash. Returns what went wrong, or empty text.
+priv fn untrash(notes: Vec<Note>, bin: str, path: str, then: Stamp, whole: bool, lang: Lang) -> str needs { std.sys.Fs } {
+    let .Some(name) = find_thrown(notes, bin, path, then, whole) else { return lang.say("в корзине его нет", "it isn't in the trash") }
+    restore(bin, name, lang).problem
+}
+
+priv fn undo_trash(items: Vec<Thrown>, bin: str, lang: Lang) -> Undone needs { std.sys.Fs } {
+    let out = Undone {}
+    let done: Vec<Thrown> = []
+    let notes = read_notes(bin)
+    for t in items {
+        let why = untrash(notes, bin, t.path, t.stamp, false, lang)
+        if why.is_empty() { done.push(t.clone()) } else { out.problem = named(t.path, why) }
+    }
+    if done.is_empty() { return move out }
+    out.text = lang.say("Восстановлено из корзины: ${done.len()}", "Restored from the trash: ${done.len()}")
+    out.step = .Some(.Trashed { items: move done })
+    move out
+}
+
+priv fn redo_trash(items: Vec<Thrown>, lang: Lang) -> Undone needs { std.sys.Fs } {
+    let out = Undone {}
+    let done: Vec<Thrown> = []
+    for t in items {
+        let why = mismatch(t.path, quick_stamp(t.path), t.stamp, lang)
+        if !why.is_empty() {
+            out.problem = named(t.path, why)
+            continue
+        }
+        out.to_trash.push(t.path.clone())
+        done.push(t.clone())
+    }
+    if done.is_empty() { return move out }
+    out.text = lang.say("Снова в корзине: ${done.len()}", "In the trash again: ${done.len()}")
+    out.step = .Some(.Trashed { items: move done })
+    move out
+}
+
+/// The copies are in the trash since the undo, so they come back from there.
+priv fn redo_copy(made: Vec<Made>, bin: str, lang: Lang) -> Undone needs { std.sys.Fs } {
+    let out = Undone {}
+    let done: Vec<Made> = []
+    let notes = read_notes(bin)
+    for m in made {
+        let why = untrash(notes, bin, m.to, m.stamp, true, lang)
+        if why.is_empty() { done.push(m.clone()) } else { out.problem = named(m.to, why) }
+    }
+    if done.is_empty() { return move out }
+    out.text = lang.say("Копии возвращены: ${done.len()}", "Copies are back: ${done.len()}")
+    out.step = .Some(.Pasted { moved: false, made: move done })
+    move out
+}
+
+/// Renames `now` to `next`; `step` is what was asked to be undone or redone.
+priv fn rename_again(now: str, next: str, stamp: Stamp, step: Step, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    let why = mismatch(now, quick_stamp(now), stamp, j.lang)
+    if why.is_empty() { why = carry(now, next, mut j) }
+    if !why.is_empty() { return Undone { problem: named(now, why) } }
+    let name = (std.path.file_name(next) ?? "").replace("\n", " ")
+    Undone { text: j.lang.say("Снова называется: $name", "Named again: $name"), step: .Some(step.clone()) }
+}
+
+priv fn undo_folder(path: str, step: Step, lang: Lang) -> Undone needs { std.sys.Fs } {
+    try {
+        if !is_dir(path)? { return Undone { problem: named(path, lang.say("это уже не папка", "it is no longer a folder")) } }
+        // The system itself refuses to remove a folder that isn't empty.
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return Undone { problem: named(path, if kind is .NotEmpty { lang.say("в папке уже что-то есть", "the folder isn't empty") } else { explain(kind, lang) }) }
+    }
+    Undone { text: lang.say("Создание папки отменено", "Creating the folder undone"), step: .Some(step.clone()) }
+}
+
+priv fn redo_folder(path: str, step: Step, lang: Lang) -> Undone needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, 493)? } catch {
+        std.sys.IoError { kind, .. } => return Undone { problem: named(path, explain(kind, lang)) }
+    }
+    Undone { text: lang.say("Папка создана снова", "The folder is created again"), step: .Some(step.clone()) }
+}
+
+/// Takes `step` back. `bin` is the trash folder with the files in it. Moving back to another disk
+/// copies, and then `j` shows the progress and can cancel; `Job { lang }` will do otherwise.
+pub fn undo(step: Step, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    match step {
+        .Pasted { moved, made } => if moved { undo_move(made, mut j) } else { undo_copy(made, j.lang) }
+        .Renamed { from, to, stamp } => rename_again(to, from, stamp, step, mut j)
+        .MadeFolder { path } => undo_folder(path, step, j.lang)
+        .Trashed { items } => undo_trash(items, bin, j.lang)
+    }
+}
+
+/// Does again what `undo` took back; `step` is the one `undo` returned.
+pub fn redo(step: Step, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    match step {
+        .Pasted { moved, made } => if moved { redo_move(made, mut j) } else { redo_copy(made, bin, j.lang) }
+        .Renamed { from, to, stamp } => rename_again(from, to, stamp, step, mut j)
+        .MadeFolder { path } => redo_folder(path, step, j.lang)
+        .Trashed { items } => redo_trash(items, j.lang)
+    }
+}
+
+const MOST_STEPS: u64 = 100
+
+/// What can be undone and redone. A step that can't be undone is dropped, or it would bar the way
+/// to the older ones.
+pub struct UndoStack {
+    priv past: Vec<Step>
+    priv future: Vec<Step>
+}
+
+pub fn UndoStack.new() -> UndoStack { UndoStack { past: [], future: [] } }
+
+pub fn UndoStack.can_undo(s: UndoStack) -> bool { !s.past.is_empty() }
+
+pub fn UndoStack.can_redo(s: UndoStack) -> bool { !s.future.is_empty() }
+
+/// Something new was done, so what was undone can't be redone any more.
+pub fn UndoStack.push(mut s: UndoStack, move step: Step) {
+    s.future.clear()
+    s.past.push(move step)
+    if s.past.len() > MOST_STEPS { s.past = s.past.slice(1, s.past.len()) }
+}
+
+pub fn UndoStack.undo(mut s: UndoStack, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(step) = try s.past.pop() else { return Undone { problem: j.lang.say("Отменять нечего", "Nothing to undo") } }
+    let out = undo(step, bin, mut j)
+    if out.step is .Some(done) { s.future.push(done.clone()) }
+    move out
+}
+
+pub fn UndoStack.redo(mut s: UndoStack, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(step) = try s.future.pop() else { return Undone { problem: j.lang.say("Повторять нечего", "Nothing to redo") } }
+    let out = redo(step, bin, mut j)
+    if out.step is .Some(done) { s.past.push(done.clone()) }
+    move out
+}

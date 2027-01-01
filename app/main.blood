@@ -65,7 +65,7 @@ priv fn start_job(spec: fm.JobSpec, serial: u64) -> Option<Running> needs { std.
     let dir = std.path.join(base, "blood-fm-${std.sys.Process.pid()}-$serial")
     try {
         std.sys.Fs.create_dir_mode(dir, 448)?
-        std.sys.write_text(std.path.join(dir, "job"), "${file_uri(spec.into)}\n${file_list_text(spec.paths, spec.moving)}")?
+        std.sys.write_text(std.path.join(dir, "job"), "#${spec.choice()}\n${file_uri(spec.into)}\n${file_list_text(spec.paths, spec.moving)}")?
         let cmd = std.sys.command("setsid")
         cmd.args = ["-f", std.sys.Process.self_path()?, "--job", dir.clone()]
         cmd.stdout = .Null
@@ -89,7 +89,9 @@ priv fn work(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std
     if files.paths.len() < 2 { return 1 }
     let spec = fm.JobSpec { paths: [], into: files.paths[0].clone(), moving: files.cutting }
     for i in 1..files.paths.len() { spec.paths.push(files.paths[i].clone()) }
-    let job = fm.Job { dir: dir.clone(), lang: language() }
+    let first = if text.is_empty() { "" } else { text.lines()[0].clone() }
+    if first.starts_with("#") { spec.choose(first[1..first.len()].clone()) }
+    let job = fm.Job { dir: dir.clone(), lang: language(), record: true }
     job.seen.pid = std.sys.Process.pid().to_u64()
     fm.run_job(spec, mut job)
     0
@@ -133,6 +135,69 @@ priv fn call_workers(dir: str, mut called: Vec<u64>) needs { std.sys.Fs, std.sys
     }
 }
 
+/// What a quick program prints, or empty text.
+priv fn ask(program: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = 3_000_000_000
+    try { std.text.from_utf8_lossy(std.sys.run_bytes(cmd, 4_000_000)?.stdout) } catch { std.sys.IoError { .. } => "" }
+}
+
+/// The desktop's own choice; without one the window is dark.
+priv fn is_light() -> bool needs { std.sys.Process } {
+    let said = ask("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"])
+    !said.is_empty() && !said.contains("dark")
+}
+
+priv fn read_disks(lang: fm.Lang) -> Vec<fm.Disk> needs { std.sys.Process } { fm.parse_disks(ask("lsblk", fm.disk_args()), lang) }
+
+priv fn has_program(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && (std.sys.Fs.exists(std.path.join(dir, name)) ?? false) { return true } }
+    false
+}
+
+priv fn open_terminal(dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    for program in ["xdg-terminal-exec", "gnome-terminal", "x-terminal-emulator"] {
+        let cmd = std.sys.command("setsid")
+        cmd.args = ["-f", program.clone()]
+        // gnome-terminal hands the window to its server, which doesn't see this program's folder.
+        if program == "gnome-terminal" { cmd.args.push("--working-directory=$dir") }
+        cmd.cwd = dir.clone()
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        if !has_program(program) { continue }
+        let ran = try std.sys.Process.run_status(cmd)
+        if ran is .Ok(r) && r.status == std.sys.Exit.Code(0) { return true }
+    }
+    false
+}
+
+/// Bookmarks are shared with Nautilus and the file dialogs.
+priv fn read_marks(config: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(config, "gtk-3.0/bookmarks")) ?? "" }
+
+priv fn change_marks(config: str, path: str, add: bool) needs { std.sys.Fs } {
+    let old = read_marks(config)
+    let new = if add { fm.add_bookmark(old, path) } else { fm.remove_bookmark(old, path) }
+    if new == old { return }
+    let file = std.path.join(config, "gtk-3.0/bookmarks")
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(config, "gtk-3.0"))
+    // Written aside first: a half-written file would lose every bookmark.
+    let saved = try std.sys.write_text("$file.new", new)
+    if saved is .Ok(_) { let _ = try std.sys.Fs.rename("$file.new", file) }
+}
+
+/// The whole sidebar: standard folders, bookmarks, disks, and the trash.
+priv fn all_places(standard: Vec<Place>, marks: str, disks: Vec<fm.Disk>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for p in standard { if p.kind != PlaceKind.Bin { out.push(p.clone()) } }
+    for m in fm.parse_bookmarks(marks) { if !m.path.is_empty() { out.push(Place { name: m.name.clone(), path: m.path.clone(), kind: .Mark }) } }
+    for d in disks { out.push(Place { name: d.name.clone(), path: d.mount.clone(), kind: if d.removable { .Stick } else { .Disk }, device: d.device.clone(), size: d.size, free: d.free }) }
+    for p in standard { if p.kind == PlaceKind.Bin { out.push(p.clone()) } }
+    move out
+}
+
 /// Keeps the list up to date with the disk, and watches the folder that is open now.
 priv fn follow(mut a: App, mut watching: str, again: bool) needs { std.sys.Fs, ui.WindowHost } {
     if ui.WindowHost.dir_changed() == 1 { a.stale = true }
@@ -163,18 +228,37 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     let args = std.os.args()
     if args.len() == 2 && args[0] == "--job" { return work(args[1]) }
     if args.len() == 4 && args[0] == "--thumbs" { return thumb_work(args[1], args[2], std.num.parse_u64(args[3]) ?? 0) }
+    if args.len() >= 3 && args[0] == "--run" {
+        let rest: Vec<str> = []
+        for i in 3..args.len() { rest.push(args[i].clone()) }
+        return run_task(args[1], args[2], move rest)
+    }
     if args.len() == 2 && args[0] == "--hold" { return provide { ui.WindowHost } { hold(args[1]) } }
     let start = if args.len() > 0 { args[0].clone() } else { std.sys.Env.var("HOME") ?? "/" }
     let a = App.new(std.sys.Fs.resolve(start) ?? start.clone())
     a.lang = language()
     a.home = std.sys.Env.var("HOME") ?? "/"
     a.bin = std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(a.home, ".local/share"), "Trash/files")
-    a.places = load_places(a.home, a.bin, a.lang)
-    a.area = area_of(ui.Size { w: 1080.0, h: 700.0 })
-    let settings = std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(a.home, ".config"), "blood-fm")
-    a.grid = (std.sys.Fs.read_text(std.path.join(settings, "view")) ?? "").trim() == "tiles"
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(a.home, ".config")
+    let standard = load_places(a.home, a.bin, a.lang)
+    let disks = read_disks(a.lang)
+    a.light = is_light()
+    let settings = std.path.join(config, "blood-fm")
+    a.plain_grid = (std.sys.Fs.read_text(std.path.join(settings, "view")) ?? "").trim() == "tiles"
+    a.views = parse_views(std.sys.Fs.read_text(std.path.join(settings, "folders")) ?? "")
+    a.zoom = std.num.min(std.num.parse_u64((std.sys.Fs.read_text(std.path.join(settings, "zoom")) ?? "").trim()) ?? 2, TILES.len - 1)
+    // Open until it is closed once: nobody looks for a preview they have never seen.
+    a.peek = (std.sys.Fs.read_text(std.path.join(settings, "peek")) ?? "").trim() != "off"
+    a.places = all_places(standard, read_marks(config), disks)
+    a.clock = std.sys.Clock.wall().ns
     a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    use_view(mut a)
+    a.area = a.area_in(ui.Size { w: 1180.0, h: 740.0 })
+    a.focus = .Files
     a.load()
+    let zoom = a.zoom
+    let peek = a.peek
+    let tasks: Vec<Task> = []
     let serial: u64 = 0
     let ticking = false
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
@@ -185,15 +269,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     let watching = ""
     provide { ui.WindowHost } {
         let title = a.lang.say("Файлы", "Files")
-        let code = ui.app.run(title, 1080.0, 700.0, move a, draw) { mut a, move msg, mut cmds =>
+        let bounded = false
+        let code = ui.app.run(title, 1180.0, 740.0, move a, draw) { mut a, move msg, mut cmds =>
             if msg is .Paste && a.shared {
                 let files = parse_file_list(get_files())
                 a.cutting = files.cutting
                 a.clip = files.paths.clone()
             }
+            // Narrower than this, the sidebar and the buttons leave no room for names.
+            if !bounded { bounded = ui.WindowHost.set_min_size(ui.WindowHost.main_host(), 720.0, 460.0) != 0 }
             // The window may have been resized since the last message.
             let size = ui.WindowHost.main_size()
-            if size != 0 { a.area = area_of(ui.Size { w: (size >> 32).to_f32(), h: (size & 0xffffffff).to_f32() }) }
+            if size != 0 { a.area = a.area_in(ui.Size { w: (size >> 32).to_f32(), h: (size & 0xffffffff).to_f32() }) }
             if msg is .Dropped { a.incoming = .Some(take_drop()) }
             if msg is .Tick {
                 ticking = false
@@ -204,7 +291,62 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
             a.clock = std.sys.Clock.wall().ns
             let again = msg is .Refresh
             update(mut a, move msg)
+            // A tab or the details pane may have come or gone.
+            if size != 0 { a.area = a.area_in(ui.Size { w: (size >> 32).to_f32(), h: (size & 0xffffffff).to_f32() }); clamp_scroll(mut a) }
             follow(mut a, mut watching, again)
+            if a.quit { cmds.quit() }
+            let news = ui.WindowHost.system_changed()
+            if (news & 1) != 0 || again {
+                disks = read_disks(a.lang)
+                a.places = all_places(standard, read_marks(config), disks)
+                a.side_scroll = std.num.min(a.side_scroll, a.side_most())
+            }
+            if (news & 2) != 0 { a.light = is_light() }
+            if a.add_mark is .Some(path) {
+                change_marks(config, path, true)
+                a.add_mark = .None
+                a.places = all_places(standard, read_marks(config), disks)
+            }
+            if a.drop_mark is .Some(path) {
+                change_marks(config, path, false)
+                a.drop_mark = .None
+                a.places = all_places(standard, read_marks(config), disks)
+            }
+            if a.mount is .Some(device) {
+                let args = fm.mount_args(device)
+                // Without this the desktop may ask for a password, like Nautilus does.
+                if args.len() > 0 && args[args.len() - 1] == "--no-user-interaction" { let _ = try args.pop() }
+                serial += 1
+                if start_task(runtime, serial, .Mount, device, "udisksctl", args) is .Some(t) { tasks.push(move t) }
+                a.mount = .None
+            }
+            if std.mem.replace(mut a.unmount, .None) is .Some(device) {
+                let inside = false
+                for p in a.places { if p.device == device && !p.path.is_empty() && (a.hist.current == p.path || a.hist.current.starts_with("${p.path}/")) { inside = true } }
+                // The open folder would keep the disk busy.
+                if inside { update(mut a, .Home) }
+                follow(mut a, mut watching, false)
+                serial += 1
+                if start_task(runtime, serial, .Unmount, device, "udisksctl", fm.unmount_args(device)) is .Some(t) { tasks.push(move t) }
+            }
+            let waiting: Vec<Task> = []
+            for t in tasks {
+                let .Some(f) = take_result(t) else { waiting.push(Task { dir: t.dir.clone(), kind: t.kind, about: t.about.clone() }); continue }
+                if t.kind == TaskKind.Erase {
+                    a.reload()
+                    a.status = if f.ok { a.lang.say("Удалено навсегда", "Deleted for good") } else { a.lang.say("Удалось удалить не всё: нет прав", "Not everything was deleted: no permission") }
+                    continue
+                }
+                disks = read_disks(a.lang)
+                a.places = all_places(standard, read_marks(config), disks)
+                if !f.ok { a.status = fm.mount_problem(f.err, a.lang); continue }
+                if t.kind == TaskKind.Unmount { a.status = a.lang.say("Диск отключён, его можно вынуть", "Unmounted, safe to unplug"); continue }
+                a.status = ""
+                for i in 0..a.places.len() { if a.places[i].device == t.about && !a.places[i].path.is_empty() { update(mut a, .Place(i)); break } }
+                follow(mut a, mut watching, false)
+            }
+            tasks = move waiting
+            let counting = count_some(mut a, 6)
             if a.start is .Some(spec) {
                 serial += 1
                 if start_job(spec, serial) is .Some(job) { a.jobs.push(move job) } else { a.status = a.lang.say("Не удалось начать копирование", "Couldn't start copying") }
@@ -215,10 +357,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 let list = std.bytes.of_str(file_list_text(a.picked_paths(), false))
                 let _ = ui.WindowHost.drag_files(ui.WindowHost.main_host(), list.view_of())
             }
-            if a.grid_changed {
-                a.grid_changed = false
+            if a.views_changed || a.zoom != zoom || a.peek != peek {
+                a.views_changed = false
+                zoom = a.zoom
+                peek = a.peek
                 let _ = try std.sys.Fs.make_dir_all(settings)
-                let _ = try std.sys.write_text(std.path.join(settings, "view"), if a.grid { "tiles" } else { "list" })
+                let _ = try std.sys.write_text(std.path.join(settings, "folders"), std.text.join(a.views, "\n"))
+                let _ = try std.sys.write_text(std.path.join(settings, "zoom"), "$zoom")
+                let _ = try std.sys.write_text(std.path.join(settings, "peek"), if peek { "on" } else { "off" })
             }
             let drawing = take_thumbs(mut a, thumbs)
             let now_want = a.wanted()
@@ -228,23 +374,53 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 drop_thumbs(mut a)
             }
             if !want.is_empty() { call_workers(thumbs, mut called) }
-            if (drawing || !want.is_empty() || !a.jobs.is_empty() || a.settling) && !ticking {
+            if (counting || !tasks.is_empty() || drawing || !want.is_empty() || !a.jobs.is_empty() || a.settling) && !ticking {
                 ticking = true
-                cmds.after(std.time.Duration { ns: if !want.is_empty() { 40_000_000 } else if drawing || !a.jobs.is_empty() { 100_000_000 } else { 500_000_000 } }, .Tick)
+                cmds.after(std.time.Duration { ns: if counting { 5_000_000 } else if !want.is_empty() { 40_000_000 } else if drawing || !a.jobs.is_empty() || !tasks.is_empty() { 100_000_000 } else { 500_000_000 } }, .Tick)
             }
             if a.clip_out is .Some(list) {
                 a.shared = put_files(list)
                 a.clip_out = .None
             }
-            if a.focus_prompt {
-                a.focus_prompt = false
-                cmds.focus(prompt_field())
+            match a.focus {
+                .Stay => ()
+                .Files => cmds.focus(files_field())
+                .Prompt => cmds.focus(prompt_field())
+                _ => cmds.focus(bar_field())
+            }
+            a.focus = .Stay
+            if a.terminal is .Some(dir) {
+                if !open_terminal(dir) { a.status = a.lang.say("Не удалось открыть терминал", "Couldn't open a terminal") }
+                a.terminal = .None
+            }
+            if a.text_out is .Some(text) {
+                let bytes = std.bytes.of_str(text)
+                let _ = ui.WindowHost.clipboard_write(ui.WindowHost.main_host(), bytes.view_of())
+                a.text_out = .None
             }
             if !a.trash.is_empty() {
+                let step = fm.trashed_step(a.trash)
                 let ok = trash(a.trash)
                 a.trash = []
                 a.load()
                 a.status = if ok { a.lang.say("Перемещено в корзину", "Moved to trash") } else { a.lang.say("Не удалось переместить в корзину", "Couldn't move to trash") }
+                if ok { a.done.push(move step); a.offer = a.status.clone() }
+            }
+            if a.turn != Turn.None {
+                let j = fm.Job { lang: a.lang }
+                let r = if a.turn == Turn.Undo { a.done.undo(a.bin, mut j) } else { a.done.redo(a.bin, mut j) }
+                a.turn = .None
+                if !r.to_trash.is_empty() { let _ = trash(r.to_trash) }
+                a.reload()
+                a.status = if r.problem.is_empty() { r.text.clone() } else if r.text.is_empty() { r.problem.clone() } else { "${r.text}. ${r.problem}" }
+            }
+            if !a.wipe.is_empty() {
+                let args: Vec<str> = ["-rf", "--one-file-system", "--"]
+                for p in a.wipe { args.push(p.clone()) }
+                serial += 1
+                if start_task(runtime, serial, .Erase, "", "rm", args) is .Some(t) { tasks.push(move t) }
+                a.status = a.lang.say("Удаляю…", "Deleting…")
+                a.wipe = []
             }
             if !a.burn.is_empty() {
                 burn(a.burn)

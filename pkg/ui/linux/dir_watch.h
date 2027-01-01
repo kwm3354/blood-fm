@@ -14,6 +14,32 @@ static struct {
     uint64_t last_ns;
 } g_dir_watch = { .fd = -1, .wd = -1 };
 
+// The disks and the desktop's settings, in the same inotify. Plugging a disk in changes /dev/disk, and
+// mounting one makes /proc/self/mounts report POLLPRI.
+static struct {
+    int      dev_wd, conf_wd, mounts;
+    bool     started;
+    uint64_t gathered, ready;  // 1 is disks, 2 is settings.
+    uint64_t due_ns;
+} g_sys_watch = { .dev_wd = -1, .conf_wd = -1, .mounts = -1 };
+
+static void sys_watch_note(uint64_t what) {
+    g_sys_watch.gathered |= what;
+    if (!g_sys_watch.due_ns) g_sys_watch.due_ns = mono_ns() + 400000000uLL;
+}
+
+static void sys_watch_start(void) {
+    if (g_sys_watch.started || g_dir_watch.fd < 0) return;
+    g_sys_watch.started = true;
+    g_sys_watch.dev_wd = inotify_add_watch(g_dir_watch.fd, "/dev/disk/by-uuid", IN_CREATE | IN_DELETE | IN_MOVED_TO);
+    const char *base = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    char path[PATH_MAX];
+    int n = base && *base ? snprintf(path, sizeof(path), "%s/dconf", base) : snprintf(path, sizeof(path), "%s/.config/dconf", home ? home : "");
+    if (n > 0 && (size_t)n < sizeof(path))
+        g_sys_watch.conf_wd = inotify_add_watch(g_dir_watch.fd, path, IN_MOVED_TO | IN_CLOSE_WRITE);
+    g_sys_watch.mounts = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
+}
+
 static bool dir_watch_drain(void) {
     alignas(struct inotify_event) char buf[16384];
     bool ours = false;
@@ -23,6 +49,8 @@ static bool dir_watch_drain(void) {
         if (n <= 0) return ours;
         for (char *p = buf; p < buf + n;) {
             const struct inotify_event *ev = (const struct inotify_event *)(void *)p;
+            if (ev->wd >= 0 && ev->wd == g_sys_watch.dev_wd) sys_watch_note(1u);
+            if (ev->wd >= 0 && ev->wd == g_sys_watch.conf_wd) sys_watch_note(2u);
             if (ev->wd == g_dir_watch.wd || (ev->mask & IN_Q_OVERFLOW)) ours = true;
             if (ev->wd == g_dir_watch.wd && (ev->mask & IN_IGNORED)) g_dir_watch.wd = -1;
             p += sizeof(*ev) + ev->len;
@@ -37,12 +65,19 @@ static void dir_watch_read(void) {
 }
 
 static int dir_watch_timeout(int timeout) {
-    if (!g_dir_watch.due_ns) return timeout;
-    int left = ms_until(g_dir_watch.due_ns, mono_ns());
+    uint64_t due = g_dir_watch.due_ns;
+    if (g_sys_watch.due_ns && (!due || g_sys_watch.due_ns < due)) due = g_sys_watch.due_ns;
+    if (!due) return timeout;
+    int left = ms_until(due, mono_ns());
     return timeout < 0 || left < timeout ? left : timeout;
 }
 
 static void dir_watch_announce(LinuxShell *s, uint64_t now) {
+    if (g_sys_watch.due_ns && now >= g_sys_watch.due_ns) {
+        g_sys_watch.ready |= g_sys_watch.gathered;
+        g_sys_watch.gathered = g_sys_watch.due_ns = 0u;
+        ui_linux_push(s, (HostEvent){ .kind = EV_KEY, .a = UI_KEY_F12, .t_ns = now });
+    }
     if (!g_dir_watch.due_ns || now < g_dir_watch.due_ns) return;
     g_dir_watch.due_ns = 0u;
     g_dir_watch.last_ns = now;
@@ -55,6 +90,7 @@ uint64_t blood_ui_watch_dir(const uint8_t *path, uint64_t len) {
     if (!path || len == 0u || len >= PATH_MAX) return 0uLL;
     if (g_dir_watch.fd < 0) g_dir_watch.fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (g_dir_watch.fd < 0) return 0uLL;
+    sys_watch_start();
     if (g_dir_watch.wd >= 0) (void)inotify_rm_watch(g_dir_watch.fd, g_dir_watch.wd);
     (void)dir_watch_drain();
     g_dir_watch.changed = false;
@@ -72,4 +108,10 @@ uint64_t blood_ui_dir_changed(void) {
     bool was = g_dir_watch.changed;
     g_dir_watch.changed = false;
     return was ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_system_changed(void) {
+    uint64_t was = g_sys_watch.ready;
+    g_sys_watch.ready = 0u;
+    return was;
 }

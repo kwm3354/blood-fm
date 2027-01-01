@@ -45,13 +45,23 @@ static inline bool ui_fc_copy_file(
     return true;
 }
 
+// fm: the desktop's own font when it has one of the usual ones, else whatever sans-serif means here.
+// Drawing and measuring look fonts up separately, so both must ask for this.
+#define UI_SANS "Ubuntu Sans,Adwaita Sans,Cantarell,sans-serif"
+
 // Matches a family at 'weight'; 'exact' requires FC_FAMILY to equal 'name'.
 static inline bool ui_fc_find_family(
     const char *name, int weight, bool exact,
     char *path, size_t cap, int *index_out, size_t *len_out
 ) {
-    FcPattern *pat = FcPatternBuild(NULL, FC_FAMILY, FcTypeString, (const FcChar8 *)name,
-                                    FC_WEIGHT, FcTypeInteger, weight, (char *)NULL);
+    FcPattern *pat = NULL;
+    if (strchr(name, ',')) {  // fm: a list of families, the first one here wins.
+        pat = FcNameParse((const FcChar8 *)name);
+        if (pat) FcPatternAddInteger(pat, FC_WEIGHT, weight);
+    } else {
+        pat = FcPatternBuild(NULL, FC_FAMILY, FcTypeString, (const FcChar8 *)name,
+                             FC_WEIGHT, FcTypeInteger, weight, (char *)NULL);
+    }
     if (!pat) return false;
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);

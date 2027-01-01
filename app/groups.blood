@@ -1,0 +1,80 @@
+/// Files by day: the headings a list sorted by date gets.
+namespace fm.app
+
+/// A heading above `row`, and what is under it.
+pub struct Head { pub row: u64, pub label: str, pub files: u64 = 0, pub dirs: u64 = 0, pub size: u64 = 0 }
+
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// Whole days since 1970 in the local time zone.
+priv fn day_of(ns: i64, zone: i64) -> i64 {
+    let t = ns + zone * 1_000_000_000
+    if t < 0 { (t - DAY_NS + 1) / DAY_NS } else { t / DAY_NS }
+}
+
+/// 0 is Monday. 1970 began on a Thursday.
+priv fn weekday(day: i64) -> i64 { ((day + 3) % 7 + 7) % 7 }
+
+priv fn month_name(ns: i64, zone: i64, lang: fm.Lang) -> str {
+    let months: [str; 12] = if lang == fm.Lang.Ru { ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"] }
+        else { ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] }
+    let d = std.time.at_offset(std.time.Timestamp { ns }, zone)
+    let m = std.num.parse_u64(std.time.format_civil(d, "%m")) ?? 1
+    "${months[m - 1]} ${std.time.format_civil(d, "%Y")}"
+}
+
+/// `Сегодня`, `Вчера`, `На этой неделе`, then months.
+pub fn day_label(ns: i64, now: i64, zone: i64, lang: fm.Lang) -> str {
+    let day = day_of(ns, zone)
+    let today = day_of(now, zone)
+    if day > today { return lang.say("В будущем", "In the future") }
+    if day == today { return lang.say("Сегодня", "Today") }
+    if day == today - 1 { return lang.say("Вчера", "Yesterday") }
+    if day >= today - weekday(today) { return lang.say("На этой неделе", "This week") }
+    if day >= today - weekday(today) - 7 { return lang.say("На прошлой неделе", "Last week") }
+    month_name(ns, zone, lang)
+}
+
+/// The date of a file under its heading: what the heading doesn't say yet.
+pub fn short_date(ns: i64, now: i64, zone: i64, lang: fm.Lang) -> str {
+    let d = std.time.at_offset(std.time.Timestamp { ns }, zone)
+    let time = std.time.format_civil(d, "%H:%M")
+    let day = day_of(ns, zone)
+    let today = day_of(now, zone)
+    if day == today || day == today - 1 { return move time }
+    if day > today || day < today - weekday(today) - 7 { return human_date(ns, zone, lang) }
+    let days: [str; 7] = if lang == fm.Lang.Ru { ["пн", "вт", "ср", "чт", "пт", "сб", "вс"] } else { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] }
+    "${days[weekday(day).to_u64()]}, $time"
+}
+
+/// Headings for the rows as they are sorted now.
+priv fn day_heads(a: App) -> Vec<Head> {
+    let out: Vec<Head> = []
+    if a.opts.key != fm.SortKey.Modified || a.clock == 0 || a.in_bin() { return move out }
+    for r in 0..a.rows.len() {
+        let e: view fm.Entry = a.entries[a.rows[r]]
+        let label = day_label(e.modified_ns, a.clock, a.zone, a.lang)
+        if out.is_empty() || out[out.len() - 1].label != label { out.push(Head { row: r, label: move label }) }
+        let i = out.len() - 1
+        if e.kind == std.sys.FileKind.Dir { out[i].dirs += 1 } else { out[i].files += 1; out[i].size += e.size }
+    }
+    move out
+}
+
+/// `1 файл`, `3 файла`, `5 файлов`.
+pub fn plural(n: u64, one: str, few: str, many: str) -> str {
+    let d = n % 10
+    let h = n % 100
+    if d == 1 && h != 11 { return "$n $one" }
+    if d >= 2 && d <= 4 && (h < 12 || h > 14) { return "$n $few" }
+    "$n $many"
+}
+
+pub fn files_word(n: u64, lang: fm.Lang) -> str { if lang == fm.Lang.Ru { plural(n, "файл", "файла", "файлов") } else if n == 1 { "1 file" } else { "$n files" } }
+pub fn dirs_word(n: u64, lang: fm.Lang) -> str { if lang == fm.Lang.Ru { plural(n, "папка", "папки", "папок") } else if n == 1 { "1 folder" } else { "$n folders" } }
+
+pub fn Head.note(h: Head, lang: fm.Lang) -> str {
+    if h.files == 0 { return dirs_word(h.dirs, lang) }
+    let files = "${files_word(h.files, lang)}, ${human_size(h.size, lang)}"
+    if h.dirs == 0 { files } else { "${dirs_word(h.dirs, lang)}, $files" }
+}

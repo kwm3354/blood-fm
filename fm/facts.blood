@@ -1,0 +1,163 @@
+/// What the properties window tells about a file or a folder.
+namespace fm
+
+pub struct Facts {
+    pub kind: std.sys.FileKind
+    pub size: u64
+    pub modified_ns: i64
+    /// Like `rwxr-xr-x` and `755`. Empty where the file system keeps no permissions.
+    pub access: str
+    pub octal: str
+    /// Where a symbolic link leads, as written in it. Empty for anything else.
+    pub target: str
+}
+
+/// What only the `stat` program tells. A file system may not know when a file was created.
+pub struct Ownership {
+    pub accessed_ns: i64
+    pub created_ns: Option<i64>
+    pub uid: u64
+    pub gid: u64
+    /// Empty when the system has no such user or group.
+    pub user: str
+    pub group: str
+}
+
+/// `rwxr-xr-x`, with `s` and `t` in place of `x` for the special bits, as `ls` writes them.
+pub fn access_text(mode: u64) -> str {
+    let out = ""
+    for who in 0..3 {
+        let bits = (mode >> (6 - who * 3)) & 7
+        let special = (mode >> (11 - who)) & 1 == 1
+        let run = bits & 1 == 1
+        out.push(if bits & 4 != 0 { "r" } else { "-" })
+        out.push(if bits & 2 != 0 { "w" } else { "-" })
+        out.push(if special && who == 2 { if run { "t" } else { "T" } } else if special { if run { "s" } else { "S" } } else if run { "x" } else { "-" })
+    }
+    move out
+}
+
+/// `755`, or `4755` when a special bit is set.
+pub fn octal_text(mode: u64) -> str {
+    let special = (mode >> 9) & 7
+    let first = if special == 0 { "" } else { "$special" }
+    "${first}${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
+}
+
+/// A link is described itself, not what it leads to.
+pub fn read_facts(path: str) -> Facts needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let mode = st.mode.to_u64()
+    Facts {
+        kind: st.kind, size: st.len, modified_ns: st.modified.ns
+        access: if mode == 0 { "" } else { access_text(mode) }
+        octal: if mode == 0 { "" } else { octal_text(mode) }
+        target: if st.kind == std.sys.FileKind.Symlink { std.sys.Fs.read_link(path) ?? "" } else { "" }
+    }
+}
+
+/// Arguments for `stat`. Numbers and names only, so the system language doesn't matter.
+pub fn ownership_args(path: str) -> Vec<str> { ["--printf=%X\\n%W\\n%u\\n%g\\n%U\\n%G\\n", "--", path.clone()] }
+
+priv fn from_seconds(s: i64) -> i64 {
+    // Nanoseconds reach only to the year 2262; a broken date beyond that must not stop the program.
+    std.num.clamp(s, -9_000_000_000, 9_000_000_000) * 1_000_000_000
+}
+
+priv fn known(name: str) -> str { if name == "UNKNOWN" { "" } else { name.clone() } }
+
+pub fn parse_ownership(text: str) -> Option<Ownership> {
+    let l = text.lines()
+    if l.len() < 6 { return .None }
+    try {
+        let created = std.num.parse_i64(l[1])?
+        .Some(Ownership {
+            accessed_ns: from_seconds(std.num.parse_i64(l[0])?)
+            created_ns: if created == 0 { .None } else { .Some(from_seconds(created)) }
+            uid: std.num.parse_u64(l[2])?, gid: std.num.parse_u64(l[3])?, user: known(l[4]), group: known(l[5])
+        })
+    } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// How many things lie directly in a folder, hidden ones included. Looks at none of them.
+pub fn count_items(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.list_lossless(dir)?
+    found.entries.len() + found.invalid.len()
+}
+
+/// Adding up a folder a little at a time, so a window can show the numbers growing.
+pub struct Measure {
+    pub bytes: u64 = 0
+    /// Everything that isn't a folder. A link counts, what it leads to doesn't.
+    pub files: u64 = 0
+    /// Folders inside, without the measured one.
+    pub folders: u64 = 0
+    /// What couldn't be read, so the real size may be bigger.
+    pub unread: u64 = 0
+    /// Folders where another disk is mounted. They aren't entered: `/proc` alone claims terabytes.
+    pub other_disks: u64 = 0
+    pub done: bool = false
+    priv start: str
+    priv started: bool = false
+    priv disk: u64 = 0
+    /// Folders still to open.
+    priv waiting: Vec<str> = []
+    /// The open folder, and the names in it still to look at.
+    priv dir: str = ""
+    priv names: Vec<str> = []
+    /// Files with several names, which take up their space once.
+    priv linked: Set<u64> = Set.new()
+}
+
+pub fn Measure.new(move path: str) -> Measure { Measure { start: move path } }
+
+priv fn look(mut m: Measure, path: str) needs { std.sys.Fs } {
+    let first = !m.started
+    m.started = true
+    let .Ok(st) = try std.sys.Fs.stat(path) else {
+        m.unread += 1
+        return
+    }
+    if first { m.disk = st.dev }
+    if st.kind == std.sys.FileKind.Dir {
+        if !first { m.folders += 1 }
+        if st.dev == m.disk { m.waiting.push(path.clone()) } else { m.other_disks += 1 }
+        return
+    }
+    m.files += 1
+    if st.kind != std.sys.FileKind.File { return }
+    if st.nlink > 1 && !m.linked.insert(st.inode) { return }
+    m.bytes += st.len
+}
+
+/// Opens the next folder and returns how many names it has.
+priv fn open_next(mut m: Measure, move dir: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(found) = try std.sys.Fs.list_lossless(dir) else {
+        m.unread += 1
+        return 0
+    }
+    m.unread += found.invalid.len()
+    for item in found.entries { m.names.push(item.name.clone()) }
+    m.dir = move dir
+    found.entries.len()
+}
+
+/// Looks at about `most` files and returns whether everything is counted. One folder's names are
+/// always read in one go, so a huge folder takes a call of its own.
+pub fn Measure.step(mut m: Measure, most: u64) -> bool needs { std.sys.Fs } {
+    let left = most
+    while left > 0 && !m.done {
+        left -= 1
+        if !m.started {
+            let start = m.start.clone()
+            look(mut m, start)
+        } else if (try m.names.pop()) is .Ok(name) {
+            let path = std.path.join(m.dir, name)
+            look(mut m, path)
+        } else if (try m.waiting.pop()) is .Ok(dir) {
+            // Reading a name is far cheaper than looking at a file, but not free.
+            left -= std.num.min(left, open_next(mut m, move dir) / 16)
+        } else { m.done = true }
+    }
+    m.done
+}

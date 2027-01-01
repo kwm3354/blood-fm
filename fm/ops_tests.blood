@@ -1,0 +1,565 @@
+namespace fm
+
+/// A disk that is trouble: writing POISON fails, writing CANCEL asks the job in `/job` to stop, and
+/// writing GUEST makes another program create `/out/late.txt`.
+priv layer std.sys.Fs.Cursed: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        if text.contains("POISON") { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        if text.contains("CANCEL") { std.sys.write_text("/job/cancel", "")? }
+        if text.contains("GUEST") { std.sys.write_text("/out/late.txt", "guest")? }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn on_usb(path: str) -> bool { path.starts_with("/usb") }
+
+/// `/usb` is another disk.
+priv layer std.sys.Fs.TwoDisks: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        std.sys.Stat { dev: if on_usb(path) { 1 } else { 0 }, ..st }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if on_usb(from) != on_usb(to) { fail std.sys.IoError { kind: .Other { code: 18 }, path: from.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if on_usb(from) != on_usb(to) { fail std.sys.IoError { kind: .Other { code: 18 }, path: from.clone() } }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// Can't exchange folders, and `/a/stuck` can't be renamed.
+priv layer std.sys.Fs.Simple: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from == "/a/stuck" { fail std.sys.IoError { kind: .Denied, path: from.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+/// Writes `path`, making its folders.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(up) { std.sys.Fs.make_dir_all(up.to_owned())? }
+    std.sys.write_text(path, text)?
+}
+
+priv fn has(path: str, text: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "<none>") == text }
+
+priv fn here(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The names in `dir`, hidden ones too, so a forgotten temporary file shows.
+priv fn ls(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for item in std.sys.Fs.list(dir)? { out.push(item.name.clone()) }
+    out.sort()
+    std.text.join(out, ",")
+}
+
+/// Enough to be copied in several pieces before the end is reached.
+priv fn long(end: str) -> str {
+    let out = ""
+    for _ in 0..3000 { out.push("0123456789") }
+    out.push(end)
+    move out
+}
+
+priv fn ready(paths: Vec<str>, moving: bool, on_conflict: Conflict, merge: bool) -> JobSpec {
+    JobSpec { paths: paths.clone(), into: "/out", moving, on_conflict, merge }
+}
+
+/// Runs a job the way the other process does and reads back what it recorded.
+priv fn paste(spec: JobSpec) -> Progress needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/job")?
+    std.sys.Fs.make_dir_all("/out")?
+    let j = Job { dir: "/job", lang: .En, record: true }
+    run_job(spec, mut j)
+    parse_progress(std.sys.Fs.read_text("/job/progress") ?? "") ?? Progress {}
+}
+
+priv fn recorded() -> Step needs { std.sys.Fs } { pasted_step(std.sys.Fs.read_text("/job/made") ?? "") ?? Step.MadeFolder { path: "/no record" } }
+
+priv fn en() -> Job { Job { lang: .En } }
+
+/// What the desktop does when asked to trash a file.
+priv fn throw(path: str, name: str, date: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/t/files")?
+    let origin = ""
+    std.enc.push_percent(mut origin, path, .Path)
+    put("/t/info/${name}.trashinfo", "[Trash Info]\nPath=$origin\nDeletionDate=$date\n")?
+    std.sys.Fs.rename(path, "/t/files/$name")?
+}
+
+priv fn throw_all(paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in paths { throw(p, std.path.file_name(p) ?? "x", "2027-01-01T10:00:00")? }
+}
+
+// Replacing.
+
+test "replacing a file by a copy or a move puts the new one there and leaves no litter" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "new")?
+        put("/b/g", "new g")?
+        put("/out/f", "old")?
+        put("/out/g", "old g")?
+        assert paste(ready(["/a/f"], false, .Replace, false))?.items == 1
+        assert has("/out/f", "new") && has("/a/f", "new")
+        assert paste(ready(["/b/g"], true, .Replace, false))?.items == 1
+        assert has("/out/g", "new g") && !here("/b/g") && ls("/out")? == "f,g"
+    }
+}
+
+test "the old file survives a copy that runs out of space half way" {
+    provide { std.sys.MemFs, std.sys.Fs.Cursed, std.sys.Clock.Test } {
+        put("/a/f", long("POISON"))?
+        put("/a/d/1", "one")?
+        put("/a/d/2", long("POISON"))?
+        put("/out/f", "old")?
+        put("/out/d/1", "old one")?
+        let p = paste(ready(["/a/f", "/a/d"], false, .Replace, false))?
+        assert p.phase == Phase.Failed && p.items == 0 && p.trouble.contains("no space")
+        assert has("/out/f", "old") && has("/out/d/1", "old one")
+        assert ls("/out")? == "d,f" && ls("/out/d")? == "1"
+        assert pasted_step(std.sys.Fs.read_text("/job/made")?) is .None
+    }
+}
+
+test "the old file survives a cancel half way" {
+    provide { std.sys.MemFs, std.sys.Fs.Cursed, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        put("/a/f", "${long("CANCEL")}${long("")}")?
+        put("/out/f", "old")?
+        assert paste(ready(["/a/f"], false, .Replace, false))?.phase == Phase.Canceled
+        assert has("/out/f", "old") && ls("/out")? == "f"
+    }
+}
+
+test "pasting something onto itself never harms it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/out/f", "only")?
+        put("/out/d/x", "x")?
+        std.sys.Fs.symlink("/out", "/alias")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/out/f"), std.path.OsPath.from_str("/out/d/f"))?
+        for moving in [false, true] {
+            for merge in [false, true] {
+                for from in ["/out/f", "/out/d", "/alias/f", "/alias/d", "/out/d/f"] {
+                    let p = paste(ready([from.clone()], moving, .Replace, merge))?
+                    assert p.items == 0 && p.phase == Phase.Done
+                }
+            }
+        }
+        // A move to where the file already is doesn't rename it either.
+        assert paste(ready(["/out/f", "/alias/d"], true, .KeepBoth, false))?.items == 0
+        assert has("/out/f", "only") && has("/out/d/x", "x") && has("/out/d/f", "only")
+        assert ls("/out")? == "d,f"
+        assert clashes(["/alias/f", "/out/d", "/out/d/f"], "/out").is_empty()
+    }
+}
+
+test "a folder is never replaced by a file, nor a file by a folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/x", "file")?
+        put("/b/y/in", "in")?
+        put("/out/x/deep", "deep")?
+        put("/out/y", "file")?
+        for moving in [false, true] {
+            for merge in [false, true] {
+                let p = paste(ready(["/a/x", "/b/y"], moving, .Replace, merge))?
+                assert p.items == 0 && p.phase == Phase.Failed
+            }
+        }
+        assert has("/out/x/deep", "deep") && has("/out/y", "file") && has("/a/x", "file") && has("/b/y/in", "in")
+        assert ls("/out")? == "x,y"
+    }
+}
+
+test "a folder that holds the pasted one is not replaced or merged into" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/out/d/d/f", "inner")?
+        put("/out/d/f", "outer")?
+        for moving in [false, true] {
+            for merge in [false, true] {
+                assert paste(ready(["/out/d/d"], moving, .Replace, merge))?.phase == Phase.Failed
+            }
+        }
+        assert has("/out/d/d/f", "inner") && has("/out/d/f", "outer")
+        // Nor is it when what it holds is another of the pasted files.
+        put("/a/d/new", "new")?
+        for moving in [false, true] {
+            assert paste(ready(["/a/d", "/out/d/f"], moving, .Replace, false))?.trouble.contains("holds")
+        }
+        assert has("/out/f", "outer") && has("/a/d/new", "new") && has("/out/d/d/f", "inner")
+    }
+}
+
+test "two pasted files with one name both survive a replace" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "from a")?
+        put("/b/f", "from b")?
+        put("/c/F", "from c")?
+        put("/out/f", "old")?
+        assert paste(ready(["/a/f", "/b/f"], true, .Replace, false))?.items == 2
+        assert has("/out/f", "from a") && has("/out/f (2)", "from b")
+        // On a disk where case doesn't matter these would be one file.
+        let j = Job {}
+        j.note("/c/F", "/out/F", .Fresh)
+        assert j.brought("/out/f")
+    }
+}
+
+test "replacing a folder takes the whole old one away, whatever the file system can do" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for moving in [false, true] {
+            put("/a/d/new", "new")?
+            put("/out/d/old", "old")?
+            assert paste(ready(["/a/d"], moving, .Replace, false))?.items == 1
+            assert ls("/out/d")? == "new" && ls("/out")? == "d" && here("/a/d") != moving
+        }
+        provide { std.sys.Fs.Simple } {
+            for moving in [false, true] {
+                put("/a/d/newer", "newer")?
+                put("/out/d/old", "old")?
+                assert paste(ready(["/a/d"], moving, .Replace, false))?.items == 1
+                assert here("/out/d/newer") && !here("/out/d/old") && ls("/out")? == "d" && here("/a/d") != moving
+            }
+            put("/a/stuck/new", "new")?
+            put("/out/stuck/old", "old")?
+            assert paste(ready(["/a/stuck"], true, .Replace, false))?.phase == Phase.Failed
+            // The old folder had been set aside, and is back.
+            assert has("/a/stuck/new", "new") && has("/out/stuck/old", "old") && ls("/out")? == "d,stuck"
+        }
+    }
+}
+
+test "replacing a link replaces the link, not what it points to" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "new")?
+        put("/real", "precious")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.symlink("/real", "/out/f")?
+        assert paste(ready(["/a/f"], false, .Replace, false))?.items == 1
+        assert has("/out/f", "new") && has("/real", "precious")
+    }
+}
+
+// Merging.
+
+test "a merge goes all the way down and applies the choice to the files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for choice in [Conflict.Replace, Conflict.Skip, Conflict.KeepBoth] {
+            put("/a/d/same", "new")?
+            put("/a/d/sub/same", "new")?
+            put("/a/d/sub/extra", "extra")?
+            put("/out/d/same", "old")?
+            put("/out/d/sub/same", "old")?
+            put("/out/d/sub/mine", "mine")?
+            assert paste(ready(["/a/d"], false, choice, true))?.items == 1
+            let want = if choice == Conflict.Replace { "new" } else { "old" }
+            assert has("/out/d/same", want) && has("/out/d/sub/same", want)
+            assert has("/out/d/sub/mine", "mine") && has("/out/d/sub/extra", "extra") && ls("/out")? == "d"
+            assert here("/out/d/sub/same (2)") == (choice == Conflict.KeepBoth)
+            std.sys.Fs.remove_tree("/out")?
+        }
+    }
+}
+
+test "a merging move keeps what it skipped, and its folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/d/same", "new")?
+        put("/a/d/sub/extra", "extra")?
+        put("/out/d/same", "old")?
+        assert paste(ready(["/a/d"], true, .Skip, true))?.items == 1
+        assert has("/a/d/same", "new") && ls("/a/d")? == "same"
+        assert has("/out/d/same", "old") && has("/out/d/sub/extra", "extra")
+        assert paste(ready(["/a/d"], true, .Skip, true))?.items == 0
+        assert paste(ready(["/a/d"], true, .Replace, true))?.items == 1
+        assert has("/out/d/same", "new") && !here("/a/d")
+    }
+}
+
+// Other disks.
+
+test "a move to another disk that fails keeps the original and the file it was to replace" {
+    provide { std.sys.MemFs, std.sys.Fs.TwoDisks, std.sys.Fs.Cursed, std.sys.Clock.Test } {
+        put("/usb/f", long("POISON"))?
+        put("/usb/d/1", "one")?
+        put("/usb/d/2", long("POISON"))?
+        put("/out/f", "old")?
+        put("/out/d/old", "old")?
+        for choice in [Conflict.Replace, Conflict.KeepBoth] {
+            assert paste(ready(["/usb/f", "/usb/d"], true, choice, false))?.items == 0
+            assert here("/usb/f") && has("/usb/d/1", "one") && here("/usb/d/2")
+            assert has("/out/f", "old") && has("/out/d/old", "old") && ls("/out")? == "d,f"
+        }
+    }
+}
+
+test "a move to another disk replaces, and can be undone back across" {
+    provide { std.sys.MemFs, std.sys.Fs.TwoDisks, std.sys.Clock.Test } {
+        put("/usb/f", "new")?
+        put("/usb/d/in", "in")?
+        put("/out/f", "old")?
+        put("/out/d/gone", "gone")?
+        assert paste(ready(["/usb/f", "/usb/d"], true, .Replace, false))?.items == 2
+        assert has("/out/f", "new") && ls("/out/d")? == "in" && ls("/usb")? == "" && ls("/out")? == "d,f"
+        let back = undo(recorded(), "/t/files", mut en())
+        assert has("/usb/f", "new") && has("/usb/d/in", "in") && ls("/out")? == ""
+        assert back.problem.contains("can't be brought back: 2")
+    }
+}
+
+test "a file that appears while a long move is going on is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Fs.TwoDisks, std.sys.Fs.Cursed, std.sys.Clock.Test } {
+        put("/usb/late.txt", "GUEST")?
+        assert paste(ready(["/usb/late.txt"], true, .KeepBoth, false))?.phase == Phase.Failed
+        assert has("/out/late.txt", "guest") && has("/usb/late.txt", "GUEST") && ls("/out")? == "late.txt"
+    }
+}
+
+// Asking and recording.
+
+test "clashes name what is taken, with kinds, sizes and times" {
+    provide { std.sys.MemFs } {
+        put("/a/f", "12345")?
+        put("/a/d/x", "x")?
+        put("/a/free", "")?
+        put("/a/mixed", "file")?
+        put("/out/f", "123")?
+        put("/out/d/y", "y")?
+        put("/out/mixed/z", "z")?
+        std.sys.Fs.set_times("/a/f", .Omit, .At { value: std.time.Timestamp { ns: 70 } })?
+        let c = clashes(["/a/f", "/a/d", "/a/free", "/a/missing", "/a/mixed"], "/out")
+        assert c.len() == 3 && c[0].name == "f" && c[1].name == "d" && c[2].name == "mixed"
+        assert c[0].new_size == 5 && c[0].old_size == 3 && c[0].new_modified_ns == 70
+        assert !c[0].both_folders() && c[1].both_folders() && !c[2].both_folders()
+    }
+}
+
+test "the choice survives the way to the other process" {
+    for choice in [Conflict.KeepBoth, Conflict.Skip, Conflict.Replace] {
+        for merge in [false, true] {
+            let out = JobSpec { paths: [], into: "", moving: false }
+            out.choose(ready([], false, choice, merge).choice())
+            assert out.on_conflict == choice && out.merge == merge
+        }
+    }
+    let odd = ready([], false, .Replace, true)
+    odd.choose("nonsense")
+    assert odd.on_conflict == Conflict.KeepBoth && !odd.merge
+}
+
+test "strange names survive the record, and a damaged record is refused" {
+    let names = ["/a b/%41\n\"", "/\r\t\u{1}/я+&", "/fresh 1 2"]
+    let made: Vec<Made> = []
+    for n in names { made.push(Made { from: n.clone(), to: "${n}x", how: .Replaced, stamp: Stamp { size: 1, mark: std.u64.MAX } }) }
+    let text = made_text(made, true)
+    let .Some(step) = pasted_step(text) else { assert false; return }
+    let .Pasted { moved, made: got } = step else { assert false; return }
+    assert moved && got.len() == 3
+    for i in 0..3 { assert got[i].from == names[i] && got[i].to == "${names[i]}x" && got[i].stamp == made[i].stamp && got[i].how == How.Replaced }
+    for bad in ["", "moved 0\n", "moved 2\nfresh 1 2 /a /b\n", "moved 1\nfresh 1 2 /a\n", "moved 1\nodd 1 2 /a /b\n", "copied 1\nfresh 1 x /a /b\n", "copied 1\nfresh 1 2 /a%FF /b\n"] {
+        assert pasted_step(bad) is .None
+    }
+}
+
+test "a job that wasn't asked to record leaves nothing extra" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "1")?
+        for d in ["/job", "/out"] { std.sys.Fs.make_dir_all(d)? }
+        run_job(ready(["/a/f"], false, .KeepBoth, false), mut Job { dir: "/job" })
+        assert ls("/job")? == "progress"
+    }
+}
+
+// Undo.
+
+test "undoing a copy names the copies for the trash, and redoing brings them back from it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "f")?
+        put("/a/d/in", "in")?
+        put("/out/f", "old")?
+        let _ = paste(ready(["/a/f", "/a/d"], false, .KeepBoth, false))?
+        let s = UndoStack.new()
+        s.push(recorded())
+        let r = s.undo("/t/files", mut en())
+        assert r.problem.is_empty() && std.text.join(r.to_trash, "|") == "/out/f (2)|/out/d"
+        // Nothing is gone until the window does it.
+        assert has("/out/f (2)", "f") && has("/out/d/in", "in")
+        throw_all(r.to_trash)?
+        let again = s.redo("/t/files", mut en())
+        assert again.problem.is_empty() && has("/out/f (2)", "f") && has("/out/d/in", "in") && has("/out/f", "old")
+        assert s.undo("/t/files", mut en()).to_trash.len() == 2
+    }
+}
+
+test "a copy that was changed since stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for name in ["size", "time", "gone", "same"] { put("/a/$name", "1")? }
+        put("/a/d/deep/in", "in")?
+        let _ = paste(ready(["/a/size", "/a/time", "/a/gone", "/a/d", "/a/same"], false, .KeepBoth, false))?
+        put("/out/size", "12")?
+        std.sys.Fs.set_times("/out/time", .Omit, .At { value: std.time.Timestamp { ns: 5 } })?
+        std.sys.Fs.remove("/out/gone")?
+        put("/out/d/deep/added", "my work")?
+        let r = undo(recorded(), "/t/files", mut en())
+        assert r.to_trash.len() == 1 && r.to_trash[0] == "/out/same" && r.problem.contains("changed")
+    }
+}
+
+test "undoing a copy that replaced a file leaves the new one and says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "new")?
+        put("/out/f", "old")?
+        let _ = paste(ready(["/a/f"], false, .Replace, false))?
+        let r = undo(recorded(), "/t/files", mut en())
+        assert r.to_trash.is_empty() && r.text.is_empty() && r.step is .None && r.problem.contains("can't be brought back")
+        assert has("/out/f", "new")
+    }
+}
+
+test "undoing a merged copy takes only what the merge brought" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/d/extra", "extra")?
+        put("/a/d/same", "new")?
+        put("/out/d/same", "old")?
+        put("/out/d/mine", "mine")?
+        let _ = paste(ready(["/a/d"], false, .Skip, true))?
+        let r = undo(recorded(), "/t/files", mut en())
+        assert r.to_trash.len() == 1 && r.to_trash[0] == "/out/d/extra" && r.problem.is_empty()
+    }
+}
+
+test "the part of a folder copied before a cancel can be undone" {
+    provide { std.sys.MemFs, std.sys.Fs.Cursed, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        put("/a/d/1", "one")?
+        put("/a/d/2", "CANCEL")?
+        assert paste(ready(["/a/d"], false, .KeepBoth, false))?.phase == Phase.Canceled
+        let r = undo(recorded(), "/t/files", mut en())
+        assert has("/out/d/1", "one") && r.to_trash.len() == 1 && r.to_trash[0] == "/out/d"
+    }
+}
+
+test "a move goes back and forth, through a merge too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "f")?
+        put("/a/d/sub/deep/in", "in")?
+        put("/a/d/same", "new")?
+        put("/out/d/sub/mine", "mine")?
+        put("/out/d/same", "old")?
+        put("/out/f", "old f")?
+        let _ = paste(ready(["/a/f", "/a/d"], true, .KeepBoth, true))?
+        assert ls("/a")? == ""
+        let s = UndoStack.new()
+        s.push(recorded())
+        for _ in 0..2 {
+            let back = s.undo("/t/files", mut en())
+            assert back.problem.is_empty() && !back.text.is_empty()
+            assert has("/a/f", "f") && has("/a/d/sub/deep/in", "in") && has("/a/d/same", "new")
+            assert has("/out/f", "old f") && has("/out/d/same", "old") && ls("/out/d/sub")? == "mine" && ls("/out/d")? == "same,sub"
+            let again = s.redo("/t/files", mut en())
+            assert again.problem.is_empty() && !again.text.is_empty()
+            assert ls("/a")? == "" && has("/out/f (2)", "f") && has("/out/d/sub/deep/in", "in") && has("/out/d/same (2)", "new")
+        }
+    }
+}
+
+test "undoing a move never overwrites what took the old place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/a/f", "f")?
+        put("/a/g", "g")?
+        let _ = paste(ready(["/a/f", "/a/g"], true, .KeepBoth, false))?
+        put("/a/f", "someone else's")?
+        let s = UndoStack.new()
+        s.push(recorded())
+        let r = s.undo("/t/files", mut en())
+        assert has("/a/f", "someone else's") && has("/out/f", "f") && has("/a/g", "g")
+        assert r.problem.contains("f: the name is taken") && !r.text.is_empty()
+        // Only what went back is moved again, and not onto a newcomer.
+        put("/out/g", "newcomer")?
+        let again = s.redo("/t/files", mut en())
+        assert again.text.is_empty() && has("/out/g", "newcomer") && has("/a/g", "g") && has("/out/f", "f")
+    }
+}
+
+test "a rename goes back and forth unless the name is taken or the file changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/d/new", "1")?
+        let s = UndoStack.new()
+        s.push(renamed_step("/d/old", "/d/new"))
+        assert s.undo("", mut en()).problem.is_empty() && has("/d/old", "1") && !here("/d/new")
+        assert s.redo("", mut en()).problem.is_empty() && has("/d/new", "1") && !here("/d/old")
+        let step = renamed_step("/d/old", "/d/new")
+        put("/d/old", "other")?
+        assert undo(step, "", mut en()).problem.contains("taken") && has("/d/old", "other") && has("/d/new", "1")
+        std.sys.Fs.remove("/d/old")?
+        put("/d/new", "12")?
+        assert undo(step, "", mut en()).problem.contains("changed") && has("/d/new", "12")
+    }
+}
+
+test "a created folder is taken back only while it is empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d/new")?
+        let step = Step.MadeFolder { path: "/d/new" }
+        put("/d/new/f", "work")?
+        assert undo(step, "", mut en()).problem.contains("isn't empty") && has("/d/new/f", "work")
+        std.sys.Fs.remove("/d/new/f")?
+        assert undo(step, "", mut en()).problem.is_empty() && !here("/d/new")
+        // A file that has taken the name is not a folder to remove.
+        put("/d/new", "file")?
+        assert !undo(step, "", mut en()).problem.is_empty() && !redo(step, "", mut en()).problem.is_empty() && has("/d/new", "file")
+        std.sys.Fs.remove("/d/new")?
+        assert redo(step, "", mut en()).problem.is_empty() && here("/d/new")
+    }
+}
+
+test "trashed files come back from the trash, each to its own place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/d/f", "older")?
+        throw("/d/f", "f", "2026-01-01T10:00:00")?
+        put("/d/f", "now")?
+        put("/d/dir/in\n%", "in")?
+        let s = UndoStack.new()
+        s.push(trashed_step(["/d/f", "/d/dir"]))
+        throw("/d/f", "f.2", "2027-01-01T10:00:00")?
+        throw("/d/dir", "dir", "2027-01-01T10:00:00")?
+        let r = s.undo("/t/files", mut en())
+        assert r.problem.is_empty() && has("/d/f", "now") && has("/d/dir/in\n%", "in") && has("/t/files/f", "older")
+        let again = s.redo("/t/files", mut en())
+        assert again.to_trash.len() == 2 && has("/d/f", "now")
+    }
+}
+
+test "restoring from the trash refuses a taken place and an emptied trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put("/d/f", "mine")?
+        put("/d/g", "g")?
+        let step = trashed_step(["/d/f", "/d/g"])
+        throw_all(["/d/f", "/d/g"])?
+        put("/d/f", "newer")?
+        std.sys.Fs.remove("/t/files/g")?
+        let r = undo(step, "/t/files", mut en())
+        assert r.text.is_empty() && !r.problem.is_empty() && r.step is .None
+        assert has("/d/f", "newer") && has("/t/files/f", "mine") && !here("/d/g")
+    }
+}
+
+test "the stack drops what can't be undone, and a new step ends redoing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d/one")?
+        let s = UndoStack.new()
+        assert !s.can_undo() && s.undo("", mut en()).problem == "Nothing to undo"
+        assert s.redo("", mut en()).problem == "Nothing to redo"
+        s.push(.MadeFolder { path: "/d/one" })
+        s.push(.MadeFolder { path: "/d/missing" })
+        assert !s.undo("", mut en()).problem.is_empty() && !s.can_redo()
+        assert s.undo("", mut en()).problem.is_empty() && s.can_redo() && !s.can_undo()
+        s.push(.MadeFolder { path: "/d/two" })
+        assert !s.can_redo()
+    }
+}

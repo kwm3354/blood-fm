@@ -1,0 +1,119 @@
+/// Searching by name below a folder, a little at a time so the window never waits for the disk.
+namespace fm
+
+/// Opening a folder and looking up a match cost the disk more than comparing a name does.
+const FOLDER_COST: u64 = 20
+const MATCH_COST: u64 = 5
+
+/// The kernel's own file systems: endless, and nothing in them is the user's.
+priv fn is_kernels(path: str) -> bool { path == "/proc" || path == "/sys" || path == "/dev" }
+
+pub struct Search {
+    pub root: str
+    /// What was found, ready for `visible`. Nearer folders come first.
+    pub found: Vec<Entry>
+    /// For each of `found`, its folder relative to `root`. Empty is `root` itself.
+    pub dirs: Vec<str>
+    pub done: bool = false
+    /// It stopped at the limit, so there may be more.
+    pub capped: bool = false
+    /// Names compared so far.
+    pub looked: u64 = 0
+    /// Folders that couldn't be read.
+    pub unread: u64 = 0
+    priv needle: str
+    priv show_hidden: bool
+    priv most: u64
+    /// Folders still to open, relative to `root`. Those before `next` are done.
+    priv queue: Vec<str>
+    priv next: u64 = 0
+    /// The folder being read now, and how far.
+    priv dir: str = ""
+    priv items: Vec<std.sys.DirEntry>
+    priv at: u64 = 0
+}
+
+/// Looks for `text` in names below `root`, ignoring case. Stops after `most` matches. Blank text finds nothing.
+pub fn Search.new(root: str, text: str, show_hidden: bool, most: u64) -> Search {
+    let needle = std.text.lower(text.trim())
+    let empty = needle.is_empty()
+    Search { root: root.clone(), found: [], dirs: [], done: empty, needle: move needle, show_hidden, most, queue: [""], items: [] }
+}
+
+priv fn below(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else { std.path.join(dir, name) } }
+
+/// The full path of the folder that holds match `i`.
+pub fn Search.folder(s: Search, i: u64) -> str { if s.dirs[i].is_empty() { s.root.clone() } else { std.path.join(s.root, s.dirs[i]) } }
+
+/// The full path of match `i`.
+pub fn Search.path(s: Search, i: u64) -> str { std.path.join(s.folder(i), s.found[i].name) }
+
+/// Opens the next folder that can be read. Returns what that cost, or nothing when none are left.
+priv fn Search.open_next(mut s: Search) -> Option<u64> needs { std.sys.Fs } {
+    if s.next == s.queue.len() { return .None }
+    s.dir = std.mem.take(mut s.queue[s.next])
+    s.next += 1
+    // Drops the names already used, but not on every step: that would move the whole queue each time.
+    if s.next > 1000 && s.next * 2 > s.queue.len() {
+        s.queue.drop_front(s.next)
+        s.next = 0
+    }
+    s.at = 0
+    let listed = try std.sys.Fs.list(if s.dir.is_empty() { s.root.clone() } else { std.path.join(s.root, s.dir) })
+    match move listed {
+        .Ok(items) => s.items = move items
+        .Err(_) => {
+            s.items.clear()
+            s.unread += 1
+        }
+    }
+    .Some(FOLDER_COST)
+}
+
+priv fn Search.add(mut s: Search, item: std.sys.DirEntry, move folded: str) needs { std.sys.Fs } {
+    let entry = Entry { name: item.name.clone(), folded: move folded, kind: item.kind }
+    let meta = try std.sys.Fs.stat(std.path.join(s.root, below(s.dir, item.name)))
+    if meta is .Ok(st) {
+        entry.size = st.len
+        entry.modified_ns = st.modified.ns
+    }
+    s.found.push(move entry)
+    s.dirs.push(s.dir.clone())
+}
+
+/// Does about `budget` names' worth of work; some thousands take a few milliseconds. Call until `done`.
+/// One folder is always listed whole, so a huge one can take longer.
+pub fn Search.step(mut s: Search, budget: u64) needs { std.sys.Fs } {
+    let spent: u64 = 0
+    while !s.done && spent < budget {
+        if s.at == s.items.len() {
+            let .Some(cost) = s.open_next() else {
+                s.done = true
+                return
+            }
+            spent += cost
+            continue
+        }
+        let item = s.items[s.at].clone()
+        s.at += 1
+        spent += 1
+        if !s.show_hidden && is_hidden(item.name) { continue }
+        s.looked += 1
+        let folded = std.text.lower(item.name)
+        if folded.contains(s.needle) {
+            // Only a match too many proves that the limit hid something.
+            if s.found.len() == s.most {
+                s.capped = true
+                s.done = true
+                return
+            }
+            s.add(item, move folded)
+            spent += MATCH_COST
+        }
+        // A link to a folder is a `Symlink`, so loops and other places are never entered.
+        if item.kind != std.sys.FileKind.Dir { continue }
+        let inner = below(s.dir, item.name)
+        if is_kernels(std.path.join(s.root, inner)) { continue }
+        s.queue.push(move inner)
+    }
+}

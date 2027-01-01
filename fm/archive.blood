@@ -1,0 +1,425 @@
+/// Packing and unpacking with the system's own programs. Nothing is run here: a `Run` says what to start.
+/// New files appear in a fresh staging folder first and get their final name only once they are whole.
+namespace fm
+
+/// A program to start. The arguments go to it as they are, never through a shell.
+pub struct Run {
+    pub program: str
+    pub args: Vec<str>
+    /// The folder to start in. Empty is any.
+    pub cwd: str = ""
+    /// The file that takes its standard output. Empty is none.
+    pub out_path: str = ""
+    /// The name of the program that does the work, for `explain_run`.
+    pub tool: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum ArchiveKind { Zip, Tar, Gz, Xz, Zst, Bz2, SevenZip, Rar }
+
+@derive(Copy, Eq)
+pub enum PackFormat { Zip, TarXz, TarZst }
+
+/// The longer endings stand first: `a.tar.gz` is a tar, not a lone gzip.
+priv fn endings() -> Vec<(str, ArchiveKind)> {
+    [
+        (".tar.gz", .Tar), (".tar.xz", .Tar), (".tar.zst", .Tar), (".tar.bz2", .Tar)
+        (".tgz", .Tar), (".txz", .Tar), (".tzst", .Tar), (".tbz2", .Tar), (".tbz", .Tar), (".tar", .Tar)
+        (".zip", .Zip), (".7z", .SevenZip), (".rar", .Rar)
+        (".gz", .Gz), (".xz", .Xz), (".zst", .Zst), (".bz2", .Bz2)
+    ]
+}
+
+priv struct Split { stem: str, kind: ArchiveKind }
+
+priv fn split_name(name: str) -> Option<Split> {
+    let low = std.text.ascii_lower_str(name)
+    for e in endings() {
+        let (ending, kind) = e
+        if low.len() > ending.len() && low.ends_with(ending) {
+            return .Some(Split { stem: name[0..name.len() - ending.len()].clone(), kind })
+        }
+    }
+    .None
+}
+
+pub fn archive_kind(name: str) -> Option<ArchiveKind> {
+    let .Some(s) = split_name(name) else { return .None }
+    .Some(s.kind)
+}
+
+/// The program that opens this kind, when it's one this file manager doesn't work with. Empty is fine.
+pub fn ArchiveKind.missing(k: ArchiveKind) -> str {
+    match k { .SevenZip => "7z", .Rar => "unrar", _ => "" }
+}
+
+/// The name without the archive ending. `...gz` must not become `..`, which is another folder.
+priv fn stem_of(name: str) -> str {
+    let .Some(s) = split_name(name) else { return name.clone() }
+    if s.stem == "." || s.stem == ".." { "archive" } else { s.stem.clone() }
+}
+
+/// What the zip's table of contents says, needed before unpacking it.
+pub struct ZipFacts {
+    /// The encoding of names made on Windows or DOS, and of those made elsewhere.
+    pub dos: str = "UTF-8"
+    pub unix: str = "UTF-8"
+    /// Some files need a password, which isn't supported.
+    pub locked: bool = false
+}
+
+priv fn number(b: [u8], at: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..size { out |= b[at + i].to_u64() << (8 * i) }
+    out
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_utf8(b: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(b)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Counts that tell the old encodings apart, over all names of one zip.
+@derive(Copy)
+priv struct Clues { cp866: u64 = 0, cp1251: u64 = 0, latin: u64 = 0, other: u64 = 0, broken: bool = false }
+
+priv fn Clues.add(mut c: Clues, name: [u8]) {
+    if is_utf8(name) { return }
+    c.broken = true
+    for i in 0..name.len() {
+        let b = name[i]
+        if b < 128 { continue }
+        // Both have `р`..`п` at 0xE0..0xEF; the rest of the letters lie apart.
+        if b < 176 { c.cp866 += 1 } else if (b >= 192 && b < 224) || b >= 242 { c.cp1251 += 1 }
+        // In `Müller` the odd letters stand among plain ones, in a Russian word they never do.
+        if (i > 0 && is_letter(name[i - 1])) || (i + 1 < name.len() && is_letter(name[i + 1])) { c.latin += 1 } else { c.other += 1 }
+    }
+}
+
+priv fn Clues.encoding(c: Clues) -> str {
+    if !c.broken { "UTF-8" } else if c.latin > c.other { "CP850" } else if c.cp1251 > c.cp866 { "CP1251" } else { "CP866" }
+}
+
+/// A zip's table of contents, and where in the file it lies.
+priv struct ZipTable { bytes: std.bytes.Bytes, start: u64 }
+
+@derive(Copy)
+priv struct ZipItem { at: u64, name: u64, name_end: u64, next: u64 }
+
+/// A table longer than this is read only in part: what it starts with is enough to guess by.
+const ZIP_TABLE_MOST: u64 = 16_777_216
+
+priv fn read_table(fd: std.os.Fd) -> Option<ZipTable> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    // The end record is 22 bytes and a comment of at most 65535; a big zip has 76 more before it.
+    let from = if size > 65_633 { size - 65_633 } else { 0 }
+    let tail = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, from, 65_633, mut tail)?
+    let t = tail.view_of()
+    if t.len() < 22 { return .None }
+    let at = t.len() - 22
+    while number(t, at, 4) != 0x06054b50 {
+        if at == 0 { return .None }
+        at -= 1
+    }
+    let length = number(t, at + 12, 4)
+    if at >= 76 && number(t, at - 76, 4) == 0x06064b50 {
+        at -= 76
+        length = number(t, at + 40, 8)
+    }
+    // Counted back from the end, as some zips have a program glued to the front.
+    if length > from + at { return .None }
+    let start = from + at - length
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, start, std.num.min(length, ZIP_TABLE_MOST), mut bytes)?
+    .Some(ZipTable { bytes: move bytes, start })
+}
+
+/// The entry at `at` in the table, or nothing at its end.
+priv fn zip_item(b: [u8], at: u64) -> Option<ZipItem> {
+    if at + 46 > b.len() || number(b, at, 4) != 0x02014b50 { return .None }
+    let name = at + 46
+    let name_end = name + number(b, at + 28, 2)
+    if name_end > b.len() { return .None }
+    .Some(ZipItem { at, name, name_end, next: name_end + number(b, at + 30, 2) + number(b, at + 32, 2) })
+}
+
+/// Reads the table of contents. A file that isn't a zip gives plain facts; `unzip` will say what's wrong.
+pub fn zip_facts(path: str) -> ZipFacts needs { std.sys.Fs } {
+    let out = ZipFacts {}
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let .Some(table) = read_table(fd)? else { return move out }
+        let b = table.bytes.view_of()
+        let dos = Clues {}
+        let unix = Clues {}
+        let at: u64 = 0
+        while zip_item(b, at) is .Some(item) {
+            at = item.next
+            if number(b, item.at + 8, 2) & 1 == 1 { out.locked = true }
+            if b[item.at + 5] == 3 { unix.add(b[item.name..item.name_end]) } else { dos.add(b[item.name..item.name_end]) }
+        }
+        out.dos = dos.encoding()
+        out.unix = unix.encoding()
+    } catch { std.sys.IoError { .. } => {} }
+    move out
+}
+
+/// Marks the names in a zip that `zip` made as UTF-8. It writes them so but doesn't say it, and Windows
+/// then shows Russian names as garbage.
+priv fn mark_utf8(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let .Some(table) = read_table(fd)? else { return }
+    let b = table.bytes.view_of()
+    let at: u64 = 0
+    while zip_item(b, at) is .Some(item) {
+        at = item.next
+        let name = b[item.name..item.name_end]
+        let plain = true
+        for c in name { plain = plain && c < 128 }
+        if plain || !is_utf8(name) { continue }
+        // The same flags stand before the file itself. Past 4 GB that place is written elsewhere: left alone.
+        let local = number(b, item.at + 42, 4)
+        if local == 0xffffffff { continue }
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, local, 8, mut head)?
+        let h = head.view_of()
+        if h.len() < 8 || number(h, 0, 4) != 0x04034b50 { continue }
+        let _ = std.sys.Fs.write_at(fd, local + 7, [h[7] | 8])?
+        let _ = std.sys.Fs.write_at(fd, table.start + item.at + 9, [b[item.at + 9] | 8])?
+    }
+}
+
+/// `env` starts `tool` with English messages, which `explain_run` knows, and without the user's own defaults.
+priv fn run_tool(tool: str, move args: Vec<str>) -> Run {
+    let all: Vec<str> = ["-u", "TAR_OPTIONS", "-u", "UNZIP", "-u", "UNZIPOPT", "-u", "ZIP", "-u", "ZIPOPT", "LC_ALL=C.UTF-8", "XZ_OPT=-T0", tool.clone()]
+    all.append_cloned(args)
+    Run { program: "env", args: move all, tool: tool.clone() }
+}
+
+/// `unzip` takes `*`, `?` and `[` in the archive's own name as a pattern and may open another file.
+/// In brackets they mean themselves. The folders above are never a pattern.
+priv fn unzip_spelling(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if !name.contains("*") && !name.contains("?") && !name.contains("[") { return path.clone() }
+    let safe = name.replace("\\", "\\\\").replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+    std.path.join(std.path.parent(path) ?? "/", safe)
+}
+
+/// How to unpack the archive at the absolute `path` into `staging`. Nothing for a kind that isn't supported.
+/// `facts` matter for a zip only.
+pub fn unpack_run(path: str, staging: str, facts: ZipFacts) -> Option<Run> {
+    let name = std.path.file_name(path) ?? ""
+    let .Some(kind) = archive_kind(name) else { return .None }
+    let tool = match kind {
+        // The empty password keeps `unzip` from asking for one, and `-^` keeps newlines in names.
+        .Zip => return .Some(run_tool("unzip", ["-q", "-n", "-^", "-P", "", "-O", facts.dos.clone(), "-I", facts.unix.clone(), "-d", staging.clone(), unzip_spelling(path)]))
+        // `tar` sees the compression itself. Without `--no-overwrite-dir` an entry `./` could lock the staging folder.
+        .Tar => return .Some(run_tool("tar", ["-x", "--force-local", "--no-overwrite-dir", "-f", path.clone(), "-C", staging.clone()]))
+        .Gz => "gzip"
+        .Xz => "xz"
+        .Zst => "zstd"
+        .Bz2 => "bzip2"
+        _ => return .None
+    }
+    let run = run_tool(tool, ["-d", "-c", "--", path.clone()])
+    run.out_path = std.path.join(staging, stem_of(name))
+    .Some(move run)
+}
+
+pub fn PackFormat.ending(f: PackFormat) -> str {
+    match f { .Zip => ".zip", .TarXz => ".tar.xz", .TarZst => ".tar.zst" }
+}
+
+/// How to pack `names`, which lie in the folder `dir`, into `staging`. Links are packed as links.
+pub fn pack_run(dir: str, names: Vec<str>, staging: str, format: PackFormat) -> Run {
+    let out = std.path.join(staging, "archive${format.ending()}")
+    let run = match format {
+        .Zip => run_tool("zip", ["-r", "-q", "-y", out, "--"])
+        .TarXz => run_tool("tar", ["-c", "--xz", "--force-local", "--no-unquote", "-f", out, "--"])
+        .TarZst => run_tool("tar", ["-c", "--zstd", "--force-local", "--no-unquote", "-f", out, "--"])
+    }
+    // To `zip` the names `-` and `@` mean the standard input; it drops the `./` again.
+    for n in names { run.args.push(if format == PackFormat.Zip { "./$n" } else { n.clone() }) }
+    run.cwd = dir.clone()
+    move run
+}
+
+/// A name for the new archive: that of the only item, or of the folder they all lie in.
+pub fn pack_name(dir: str, names: Vec<str>, only_is_dir: bool, format: PackFormat) -> str {
+    let stem = if names.len() == 1 { names[0].clone() } else { std.path.file_name(dir) ?? "archive" }
+    if names.len() == 1 && !only_is_dir {
+        for i in 1..stem.len() {
+            if names[0].byte(i) == '.' { stem = names[0][0..i].clone() }
+        }
+    }
+    "${stem}${format.ending()}"
+}
+
+/// Makes the empty folder in `dir` where the work goes on. It's hidden until `finish_*` renames it or takes it away.
+/// If the program fails, delete it with everything inside.
+pub fn start_staging(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = free_path(dir, ".blood-fm-archive")?
+    std.sys.Fs.create_dir_mode(path, 511)?
+    move path
+}
+
+/// `problem` is empty when it worked. Otherwise everything is still in the staging folder.
+pub struct Finished {
+    pub path: str = ""
+    /// Links that led out of the archive and were taken away.
+    pub dropped: u64 = 0
+    pub problem: str = ""
+}
+
+/// As `free_path`, but the number goes before the whole `ending`: `a (2).tar.xz`.
+priv fn free_with(dir: str, stem: str, ending: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "${stem}${ending}")
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = std.path.join(dir, "${stem} (${n})${ending}")
+        n += 1
+    }
+    move path
+}
+
+/// Archives may hold folders nobody can write in, and nothing can be taken out of them, nor can they be moved.
+/// Gives the owner that right and returns the old permissions for `relock`, or 0 if nothing had to change.
+priv fn unlock(dir: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.stat(dir)?
+    if meta.kind != std.sys.FileKind.Dir || meta.mode == 0 || meta.mode & 128 != 0 { return 0 }
+    let old = meta.mode.to_u32()
+    set_mode(dir, old | 128)?
+    old
+}
+
+priv fn relock(dir: str, old: u32) needs { std.sys.Fs } { if old != 0 { let _ = try set_mode(dir, old) } }
+
+priv fn set_mode(dir: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Whether the link at `path` leads somewhere inside `root`, following other links on the way.
+priv fn stays_inside(path: str, root: str) -> bool needs { std.sys.Fs } {
+    try {
+        // An absolute one would break anyway once the folder gets its final name.
+        if std.sys.Fs.read_link(path)?.starts_with("/") { return false }
+        is_inside(std.sys.Fs.resolve(path)?, root)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes links that lead out of `root`. `unzip` and `tar` never write through such a link, but they leave it,
+/// and then opening or changing "a file from the archive" would reach one of the user's own.
+priv fn drop_outside_links(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(root)?
+    let dropped: u64 = 0
+    let left: Vec<str> = [real.clone()]
+    while !left.is_empty() {
+        let .Ok(dir) = try left.pop() else { break }
+        // What can't be listed can't be opened through its links either.
+        let listed = try std.sys.Fs.list(dir)
+        let .Ok(items) = listed else { continue }
+        for item in items {
+            let path = std.path.join(dir, item.name)
+            if item.kind == std.sys.FileKind.Dir {
+                left.push(move path)
+            } else if item.kind == std.sys.FileKind.Symlink && !stays_inside(path, real) {
+                let old = unlock(dir)?
+                std.sys.Fs.remove(path)?
+                relock(dir, old)
+                dropped += 1
+            }
+        }
+    }
+    dropped
+}
+
+priv fn settle(staging: str, archive: str, mut out: Finished) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(staging) ?? "/"
+    let inside = std.sys.Fs.list_lossless(staging)?
+    if inside.entries.len() == 1 && inside.invalid.is_empty() && inside.entries[0].kind != std.sys.FileKind.Symlink {
+        let only = inside.entries[0].name.clone()
+        let from = std.path.join(staging, only)
+        let is_dir = inside.entries[0].kind == std.sys.FileKind.Dir
+        // Links are measured against what is moved, not against the staging folder that goes away.
+        if is_dir { out.dropped = drop_outside_links(from)? }
+        let to = if is_dir { free_with(dir, only, "")? } else { free_path(dir, only)? }
+        let old = unlock(from)?
+        std.sys.Fs.rename(from, to)?
+        relock(to, old)
+        out.path = move to
+        let _ = try std.sys.Fs.remove(staging)
+        return
+    }
+    out.dropped = drop_outside_links(staging)?
+    let to = free_with(dir, stem_of(std.path.file_name(archive) ?? "archive"), "")?
+    std.sys.Fs.rename(staging, to)?
+    out.path = move to
+}
+
+/// Call when unpacking `archive` into `staging` worked. A lone file or folder comes out under its own name;
+/// anything else stays together in a folder named after the archive. Taken names get a number.
+pub fn finish_unpack(staging: str, archive: str, lang: Lang) -> Finished needs { std.sys.Fs } {
+    let out = Finished {}
+    try { settle(staging, archive, mut out)? } catch { std.sys.IoError { kind, .. } => out.problem = explain(kind, lang) }
+    move out
+}
+
+/// Call when packing into `staging` worked: gives the archive its name from `pack_name`, or a free one like it.
+pub fn finish_pack(staging: str, name: str, format: PackFormat, lang: Lang) -> Finished needs { std.sys.Fs } {
+    let out = Finished {}
+    try {
+        let from = std.path.join(staging, "archive${format.ending()}")
+        if format == PackFormat.Zip { mark_utf8(from)? }
+        let to = free_with(std.path.parent(staging) ?? "/", stem_of(name), format.ending())?
+        std.sys.Fs.rename(from, to)?
+        out.path = move to
+        let _ = try std.sys.Fs.remove(staging)
+    } catch { std.sys.IoError { kind, .. } => out.problem = explain(kind, lang) }
+    move out
+}
+
+priv fn has_any(text: str, parts: Vec<str>) -> bool {
+    for p in parts { if text.contains(p) { return true } }
+    false
+}
+
+/// Why `tool` failed, from its exit code and English messages. Empty when it worked.
+pub fn explain_run(tool: str, code: u64, stderr: str, lang: Lang) -> str {
+    // 1 from `unzip` and 2 from `gzip` are remarks about a file that did unpack.
+    if code == 0 || (tool == "unzip" && code == 1) || (tool == "gzip" && code == 2) { return "" }
+    let t = std.text.ascii_lower_str(stderr)
+    // `tar` starts the unpacker itself: `tar (child): xz: Cannot exec: No such file or directory`.
+    let refused = t.find(": cannot exec") ?? 0
+    if refused > 0 { return explain_run(t[t[0..refused].rfind(" ") ?? 0..refused].trim(), 127, "", lang) }
+    if code == 127 { return lang.say("не установлена программа, нужная для архива ($tool)", "a program this archive needs is missing ($tool)") }
+    if (tool == "unzip" && code == 82) || t.contains("password") { return lang.say("архив защищён паролем", "the archive needs a password") }
+    if has_any(t, ["no space left", "disk full", "wrote only"]) { return lang.say("на диске нет места", "no space left on the disk") }
+    if t.contains("read-only file system") { return lang.say("диск только для чтения", "the disk is read-only") }
+    if t.contains("permission denied") { return lang.say("нет прав", "permission denied") }
+    if t.contains("file name too long") { return lang.say("слишком длинное имя файла", "a file name is too long") }
+    // The last two are files behind a link that the archive itself made.
+    if has_any(t, ["member name contains", "exists but is not directory", "not a directory"]) { return lang.say("архив пытается выйти за пределы своей папки", "the archive tries to write outside its folder") }
+    if t.contains("file changed as we read it") { return lang.say("файлы менялись во время упаковки", "the files changed while being packed") }
+    if has_any(t, ["unsupported compression method", "need pk compat"]) { return lang.say("неизвестный способ сжатия", "unknown compression method") }
+    if has_any(t, ["unexpected end", "unexpected eof", "premature end", "ends unexpectedly", "cannot hard link", "bad crc", "crc error", "checksum", "corrupt", "invalid compressed data", "data integrity", "end-of-central-directory"]) {
+        return lang.say("архив повреждён или скачан не полностью", "the archive is damaged or incomplete")
+    }
+    if has_any(t, ["not look like a tar", "not in gzip format", "not recognized", "unsupported format", "not a bzip2"]) {
+        return lang.say("это не архив или он повреждён", "this isn't an archive, or it's damaged")
+    }
+    if has_any(t, ["no such file", "cannot find or open"]) { return lang.say("файл не найден", "file not found") }
+    for raw in stderr.lines() {
+        let line = raw.trim()
+        if !line.is_empty() { return if line.starts_with(tool) { line } else { "$tool: $line" } }
+    }
+    lang.say("ошибка $code в программе $tool", "$tool failed with code $code")
+}

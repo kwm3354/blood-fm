@@ -1,0 +1,56 @@
+/// How each folder was last looked at: list or tiles, and the order. One line a folder, newest last.
+namespace fm.app
+
+const MOST_VIEWS: u64 = 400
+
+priv fn key_word(k: fm.SortKey) -> str { match k { .Name => "name", .Size => "size", .Modified => "time", .Kind => "kind" } }
+
+priv fn view_line(a: App) -> str {
+    "${if a.grid { "tiles" } else { "list" }} ${key_word(a.opts.key)} ${if a.opts.descending { "down" } else { "up" }} ${a.hist.current.replace("\n", " ")}"
+}
+
+/// Everything after the third space is the folder.
+priv fn view_folder(line: str) -> str {
+    let at: u64 = 0
+    for _ in 0..3 { at += (line[at..line.len()].find(" ") ?? 0) + 1 }
+    line[at..line.len()].clone()
+}
+
+/// Remembers how the open folder looks now.
+priv fn keep_view(mut a: App) {
+    let line = view_line(a)
+    let folder = view_folder(line)
+    let left: Vec<str> = []
+    for old in a.views { if view_folder(old) != folder { left.push(old.clone()) } }
+    left.push(move line)
+    while left.len() > MOST_VIEWS { let _ = try left.remove(0) }
+    a.views = move left
+    a.views_changed = true
+}
+
+/// Shows the folder just opened the way it was left. A new one is a list by name, and downloads
+/// start with the newest.
+priv fn use_view(mut a: App) {
+    a.grid = a.plain_grid
+    a.opts.key = .Name
+    a.opts.descending = false
+    for p in a.places {
+        if p.kind == PlaceKind.Downloads && p.path == a.hist.current {
+            a.opts.key = .Modified
+            a.opts.descending = true
+        }
+    }
+    for line in a.views {
+        if view_folder(line) != a.hist.current { continue }
+        let w = line.split(" ")
+        a.grid = w[0] == "tiles"
+        a.opts.key = if w[1] == "size" { .Size } else if w[1] == "time" { .Modified } else if w[1] == "kind" { .Kind } else { .Name }
+        a.opts.descending = w[2] == "down"
+    }
+}
+
+pub fn parse_views(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() { if l.split(" ").len() >= 4 { out.push(l.clone()) } }
+    move out
+}

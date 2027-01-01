@@ -8,7 +8,21 @@ pub enum Phase { Running, Done, Canceled, Failed }
 @derive(Eq, std.Show)
 pub struct Canceled {}
 
-pub struct JobSpec { pub paths: Vec<str>, pub into: str, pub moving: bool }
+/// `on_conflict` is about names already taken in `into`; `merge` joins folders and applies it inside.
+pub struct JobSpec { pub paths: Vec<str>, pub into: str, pub moving: bool, pub on_conflict: Conflict = .KeepBoth, pub merge: bool = false }
+
+/// The choice as a word, for handing the job to another process.
+pub fn JobSpec.choice(s: JobSpec) -> str {
+    let word = match s.on_conflict { .KeepBoth => "keep", .Skip => "skip", .Replace => "replace" }
+    if s.merge { "${word}+merge" } else { word.clone() }
+}
+
+/// Reads what `choice` wrote. Anything else keeps both files, which loses nothing.
+pub fn JobSpec.choose(mut s: JobSpec, word: str) {
+    let parts = word.trim().split("+")
+    s.on_conflict = if parts[0] == "replace" { .Replace } else if parts[0] == "skip" { .Skip } else { .KeepBoth }
+    s.merge = parts.len() == 2 && parts[1] == "merge"
+}
 
 pub struct Progress {
     pub phase: Phase = .Running
@@ -23,7 +37,28 @@ pub struct Progress {
 }
 
 /// `dir` holds the progress file; empty `dir` reports nowhere.
-pub struct Job { pub dir: str = "", pub seen: Progress = Progress {}, pub lang: Lang = .Ru, pub last_ns: u64 = 0, pub durable: bool = false }
+pub struct Job {
+    pub dir: str = ""
+    pub seen: Progress = Progress {}
+    pub lang: Lang = .Ru
+    pub last_ns: u64 = 0
+    pub durable: bool = false
+    /// Leave a file `made` in `dir` saying what was created, for undo. Whoever asks removes it.
+    pub record: bool = false
+    pub made: Vec<Made> = []
+    /// Lowercase paths this job has created, for disks where `A` and `a` are one file.
+    pub own: Set<str> = Set.new()
+    /// Everything being pasted, so that one of them is never deleted to make room for another.
+    pub sources: Vec<str> = []
+}
+
+/// Remembers something the job has put at `to`.
+fn Job.note(mut j: Job, from: str, to: str, how: How) needs { std.sys.Fs } {
+    if how != How.Merged { let _ = j.own.insert(std.text.lower(to)) }
+    if j.record { j.made.push(Made { from: from.clone(), to: to.clone(), how, stamp: if how == How.Merged { Stamp {} } else { stamp_of(to) } }) }
+}
+
+fn Job.brought(j: Job, path: str) -> bool { j.own.contains(std.text.lower(path)) }
 
 const REPORT_NS: u64 = 100_000_000
 
@@ -86,10 +121,16 @@ pub fn explain(kind: std.sys.IoKind, lang: Lang) -> str {
     }
 }
 
+priv fn save_made(j: Job, moving: bool) needs { std.sys.Fs } {
+    if !j.record || j.dir.is_empty() { return }
+    let _ = try std.sys.write_text(std.path.join(j.dir, "made"), made_text(j.made, moving))
+}
+
 /// Pastes everything in `spec`. One file that fails doesn't stop the others.
 pub fn run_job(spec: JobSpec, mut j: Job) needs { std.sys.Fs, std.sys.Clock } {
     try {
         j.tick(true)?
+        j.sources = spec.paths.clone()
         for path in spec.paths {
             if !spec.moving || !same_disk(path, spec.into) { measure(path, mut j)? }
         }
@@ -98,11 +139,13 @@ pub fn run_job(spec: JobSpec, mut j: Job) needs { std.sys.Fs, std.sys.Clock } {
         for path in spec.paths {
             let name = std.path.file_name(path) ?? path.clone()
             try {
-                let out = if spec.moving { move_into(path, spec.into, .KeepBoth, mut j)? } else { copy_into(path, spec.into, .KeepBoth, mut j)? }
+                let out = if spec.moving { move_into(path, spec.into, spec.on_conflict, mut j, spec.merge)? } else { copy_into(path, spec.into, spec.on_conflict, mut j, spec.merge)? }
                 if out == Outcome.Done { j.seen.items += 1 }
             } catch {
                 std.sys.IoError { kind, .. } => j.seen.trouble = "$name: ${explain(kind, j.lang)}"
                 IntoItself { .. } => j.seen.trouble = j.lang.say("Нельзя вставить папку в саму себя", "A folder can't be pasted into itself")
+                HoldsSource { .. } => j.seen.trouble = j.lang.say("$name: в папке, которую надо заменить, лежат вставляемые файлы", "$name: the folder to replace holds files being pasted")
+                WrongKind { .. } => j.seen.trouble = j.lang.say("$name: папку нельзя заменить файлом, а файл папкой", "$name: a folder can't replace a file, nor a file a folder")
                 NotCopyable { .. } => j.seen.trouble = j.lang.say("$name: такой объект нельзя скопировать", "$name: this kind of file can't be copied")
                 NotSame { .. } => j.seen.trouble = j.lang.say("$name: копия не совпала, оригинал не тронут", "$name: the copy didn't match, the original is untouched")
                 Canceled {} => fail Canceled {}
@@ -113,5 +156,7 @@ pub fn run_job(spec: JobSpec, mut j: Job) needs { std.sys.Fs, std.sys.Clock } {
     } catch {
         Canceled {} => j.seen.phase = .Canceled
     }
+    // Before the last report, so whoever sees the job finished finds the record too.
+    save_made(j, spec.moving)
     report(j)
 }

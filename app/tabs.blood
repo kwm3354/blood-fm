@@ -1,0 +1,83 @@
+/// Several folders open in one window. The open tab lives in `App` itself; the rest wait here.
+namespace fm.app
+
+pub struct Tab { pub hist: fm.History, pub scroll: f32 = 0.0, pub selected: str = "" }
+
+/// Puts the open tab away into its slot.
+priv fn stash(mut a: App) {
+    let hist = std.mem.replace(mut a.hist, fm.History.new(a.hist.current.clone()))
+    let selected = if a.selected is .Some(r) { a.name_at(r) } else { "" }
+    a.tabs[a.tab] = Tab { hist: move hist, scroll: a.scroll, selected: move selected }
+}
+
+/// Makes tab `i` the open one. `stash` has already put the old one away, or it is gone.
+priv fn bring(mut a: App, i: u64) needs { std.sys.Fs } {
+    a.tab = i
+    let t = std.mem.replace(mut a.tabs[i], Tab { hist: fm.History.new("/") })
+    let scroll = t.scroll
+    let name = t.selected.clone()
+    a.hist = t.hist.clone()
+    arrive(mut a)
+    a.scroll = scroll
+    clamp_scroll(mut a)
+    if a.row_named(name) is .Some(r) { mark_only(mut a, r) }
+}
+
+priv fn pick_tab(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.tabs.len() || i == a.tab { return }
+    stash(mut a)
+    bring(mut a, i)
+}
+
+/// Opens `path` in a new tab right after the open one, and goes there if `show`.
+priv fn open_tab(mut a: App, path: str, show: bool) needs { std.sys.Fs } {
+    let _ = try a.tabs.insert(a.tab + 1, Tab { hist: fm.History.new(path.clone()) })
+    if show { pick_tab(mut a, a.tab + 1) }
+    else {
+        // The tab strip appears with the second tab and moves the files down.
+        a.area.h = std.num.max(ROW_H, a.area.h)
+    }
+}
+
+/// Closes tab `i`. Closing the only one closes the window.
+priv fn close_tab(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.tabs.len() { return }
+    if a.tabs.len() == 1 { a.quit = true; return }
+    let path = a.tab_path(i)
+    a.closed.push(move path)
+    let was = a.tab
+    if i == was {
+        let _ = try a.tabs.remove(i)
+        bring(mut a, std.num.min(i, a.tabs.len() - 1))
+    } else {
+        let _ = try a.tabs.remove(i)
+        if i < was { a.tab -= 1 }
+    }
+}
+
+priv fn reopen_tab(mut a: App) needs { std.sys.Fs } {
+    let .Ok(path) = try a.closed.pop() else { return }
+    open_tab(mut a, path, true)
+}
+
+/// Swaps the open tab with its neighbor.
+priv fn move_tab(mut a: App, by: i64) {
+    let to = a.tab.to_i64() + by
+    if to < 0 || to >= a.tabs.len().to_i64() { return }
+    a.tabs.swap(a.tab, to.to_u64())
+    a.tab = to.to_u64()
+}
+
+/// The next tab, going around.
+priv fn step_tab(mut a: App, by: i64) needs { std.sys.Fs } {
+    let n = a.tabs.len().to_i64()
+    pick_tab(mut a, ((a.tab.to_i64() + by + n) % n).to_u64())
+}
+
+pub fn App.tab_path(a: App, i: u64) -> str { if i == a.tab { a.hist.current.clone() } else { a.tabs[i].hist.current.clone() } }
+
+/// What a folder is called in a tab.
+pub fn App.title_of(a: App, path: str) -> str {
+    for p in a.places { if p.path == path { return p.name.clone() } }
+    std.path.file_name(path) ?? path.clone()
+}

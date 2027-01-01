@@ -1,34 +1,45 @@
 /// Sidebar folders and the clickable path.
 namespace fm.app
 
+@derive(Copy, Eq)
+pub enum PlaceKind { Home, Desktop, Downloads, Documents, Pictures, Videos, Music, Mark, Disk, Stick, Bin }
+
 @derive(Eq)
-pub struct Place { pub name: str, pub path: str }
+pub struct Place {
+    pub name: str
+    /// Empty for a disk that isn't mounted.
+    pub path: str
+    pub kind: PlaceKind = .Mark
+    pub device: str = ""
+    pub size: u64 = 0
+    pub free: u64 = 0
+}
 
 /// Folders from `user-dirs.dirs` text such as `XDG_MUSIC_DIR="$HOME/Музыка"`, in a useful order.
 pub fn parse_user_dirs(text: str, home: str) -> Vec<Place> {
     let out: Vec<Place> = []
-    for key in ["DESKTOP", "DOWNLOAD", "DOCUMENTS", "PICTURES", "VIDEOS", "MUSIC"] {
-        let start = "XDG_${key}_DIR=\"$$HOME/"
+    let kinds: [(str, PlaceKind); 6] = [("DOWNLOAD", .Downloads), ("DESKTOP", .Desktop), ("DOCUMENTS", .Documents), ("PICTURES", .Pictures), ("VIDEOS", .Videos), ("MUSIC", .Music)]
+    for k in kinds {
+        let start = "XDG_${k.0}_DIR=\"$$HOME/"
         for line in text.lines() {
             let l = line.trim()
             if !l.starts_with(start) || !l.ends_with("\"") || l.len() <= start.len() + 1 { continue }
             let name = l[start.len()..l.len() - 1].clone()
             let path = std.path.join(home, name)
-            out.push(Place { name: move name, path: move path })
+            out.push(Place { name: move name, path: move path, kind: k.1 })
         }
     }
     move out
 }
 
-/// Home, the user's standard folders that exist, the whole disk and the trash.
+/// Home, the user's standard folders that exist, and the trash. Bookmarks and disks come later.
 pub fn load_places(home: str, bin: str, lang: fm.Lang) -> Vec<Place> needs { std.sys.Fs } {
-    let out: Vec<Place> = [Place { name: lang.say("Домашняя папка", "Home"), path: home.clone() }]
+    let out: Vec<Place> = [Place { name: lang.say("Домашняя папка", "Home"), path: home.clone(), kind: .Home }]
     let text = std.sys.Fs.read_text(std.path.join(home, ".config/user-dirs.dirs")) ?? ""
     for p in parse_user_dirs(text, home) {
-        if std.sys.Fs.exists(p.path) ?? false { out.push(Place { name: p.name.clone(), path: p.path.clone() }) }
+        if std.sys.Fs.exists(p.path) ?? false { out.push(p.clone()) }
     }
-    out.push(Place { name: lang.say("Весь диск", "Whole disk"), path: "/" })
-    out.push(Place { name: lang.say("Корзина", "Trash"), path: bin.clone() })
+    out.push(Place { name: lang.say("Корзина", "Trash"), path: bin.clone(), kind: .Bin })
     move out
 }
 
@@ -56,4 +67,18 @@ pub fn crumbs(path: str, home: str, bin: str, most: u64, lang: fm.Lang) -> Vec<P
     out.truncate(most)
     out.reverse()
     move out
+}
+
+/// What was typed into the path field as a real path: `~` is home, and anything else without a
+/// leading `/` is inside the open folder.
+pub fn typed_path(text: str, home: str, here: str) -> str {
+    let t = text.trim()
+    if t == "~" { return home.clone() }
+    if t.starts_with("~/") { return std.path.join(home, t[2..t.len()].clone()) }
+    if t.starts_with("file://") {
+        let files = parse_file_list(t)
+        if files.paths.len() == 1 { return files.paths[0].clone() }
+    }
+    let path = if t.starts_with("/") { t.clone() } else { std.path.join(here, t) }
+    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
 }

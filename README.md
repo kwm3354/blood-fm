@@ -28,26 +28,41 @@ A folder with 446 items, Nautilus 46.4, GTK 4.14.5, Ubuntu 24.04, Xeon E5-2670, 
 - **It isn't the disk.** `ls -lA` reads the same folder in 9 ms.
 - **The window stays empty for over a second with one core almost fully busy.** Stack samples from that time mostly show GTK creating and laying out widgets. It looks like the interface is built for a large batch of files first and shown only after that.
 
-How I measured: an Xvfb virtual screen, the folder already in the disk cache, 1–2 runs per row. Nautilus drew without the GPU (`GSK_RENDERER=cairo`), blood-fm through Vulkan. Expect different numbers on a real desktop. The stacks were taken without debug symbols, so the last point is an explanation that fits the data, not a proof.
+How I measured: an Xvfb virtual screen, the folder already in the disk cache, 1–2 runs per row. Nautilus drew without the GPU (`GSK_RENDERER=cairo`), blood-fm through Vulkan. This was the first version, before tabs and the preview pane. Expect different numbers on a real desktop. The stacks were taken without debug symbols, so the last point is an explanation that fits the data, not a proof.
 
 blood-fm builds only the rows on screen, and makes previews only for those.
 
 ## Features
 
-- List and tiles, with previews of photos, videos and PDFs.
+- List and tiles of any size, with previews of photos, videos and PDFs. Each folder remembers its view and order.
+- A preview pane with a large picture and the facts about the file.
+- When sorted by date, files are grouped by day, and a bar under each size shows what takes up the space.
+- Tabs.
+- Disks and bookmarks in the sidebar. The bookmarks are shared with Nautilus.
+- Undo and redo for pasting, renaming, new folders and the trash.
+- A question when a pasted name is already taken: keep both, replace or skip.
+- Light and dark, following the system.
 - Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
 - Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
 - The list updates by itself when files in the open folder change.
 - New folder, rename, trash with restore and empty, right-click menu.
-- Search in the current folder, and sorting that puts `file 2` before `file 10`.
+- Search in the current folder: just start typing. `file 2` is sorted before `file 10`.
 - English and Russian interface, chosen by the system language.
 
 | Keys | Action |
 |---|---|
 | `Ctrl+1` / `Ctrl+2` | list / tiles |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
+| `Space` | preview pane |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | new tab / close / reopen |
+| `Ctrl+PgUp` / `Ctrl+PgDn`, `Alt+1`…`Alt+9` | switch tabs |
+| `Ctrl+F`, `Ctrl+L` | find, type a path |
+| `Ctrl+D` | bookmark this folder |
+| `Ctrl` with `+`, `-` or the wheel | tile size |
 | `Ctrl+A`, `Esc` | select all, select nothing |
 | `F2`, `Delete` | rename, move to trash (inside the trash: delete for good, after a question) |
+| `Shift+Delete` | delete for good, after a question |
 | `Ctrl+Shift+N` | new folder |
 | `Ctrl+H`, `F5` | hidden files, refresh |
 | `Alt+←` / `Alt+→` / `Alt+↑` | back / forward / up |
@@ -77,6 +92,7 @@ Tests: `blood test fm app`.
 
 ## Not there yet
 
+- Search in subfolders, archives, "Open with", properties. The core for them is in `fm/`, the window doesn't use it yet. The full comparison with Nautilus is in [docs/nautilus.ru.md](docs/nautilus.ru.md) (in Russian).
 - Wayland: the file clipboard and drag and drop work only on X11.
 - On a network drive, changes made from another computer show up only after `F5`.
 - The preview cache, `~/.cache/blood-fm`, is never cleaned up.

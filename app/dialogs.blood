@@ -1,0 +1,220 @@
+/// What opens over the window: the right-click menu and questions.
+namespace fm.app
+
+const MENU_W: f32 = 264.0
+const ITEM_H: f32 = 31.0
+const GAP_H: f32 = 11.0
+
+/// One line of a menu. `gap` puts a divider above it.
+priv struct Item { icon: str, label: str, hint: str = "", msg: Msg, on: bool = true, gap: bool = false }
+
+priv fn place_items(a: App, i: u64) -> Vec<Item> {
+    let l = a.lang
+    let p: view Place = a.places[i]
+    let out: Vec<Item> = []
+    if p.path.is_empty() {
+        out.push(Item { icon: I_DISK, label: l.say("Подключить", "Mount"), msg: .Place(i) })
+        return move out
+    }
+    out.push(Item { icon: I_OPEN, label: l.say("Открыть", "Open"), msg: .Place(i) })
+    out.push(Item { icon: I_PLUS, label: l.say("Открыть в новой вкладке", "Open in a new tab"), msg: .OpenTab(p.path.clone()) })
+    if p.kind == PlaceKind.Mark { out.push(Item { icon: I_CLOSE, label: l.say("Убрать из закладок", "Remove the bookmark"), msg: .DropMark(i), gap: true }) }
+    if (p.kind == PlaceKind.Disk || p.kind == PlaceKind.Stick) && p.path != "/" { out.push(Item { icon: I_EJECT, label: l.say("Отключить", "Unmount"), msg: .Unmount(i), gap: true }) }
+    if p.kind == PlaceKind.Bin { out.push(Item { icon: I_TRASH, label: l.say("Очистить корзину", "Empty the trash"), msg: .EmptyBin, on: a.in_bin() && !a.entries.is_empty(), gap: true }) }
+    move out
+}
+
+priv fn menu_items(a: App, m: Menu) -> Vec<Item> {
+    if m.place is .Some(i) { return if i < a.places.len() { place_items(a, i) } else { [] } }
+    let l = a.lang
+    let out: Vec<Item> = []
+    let bin = a.in_bin()
+    if m.on_file {
+        if !m.many { out.push(Item { icon: I_OPEN, label: l.say("Открыть", "Open"), hint: "Enter", msg: .OpenSelected }) }
+        if bin {
+            out.push(Item { icon: I_RESTORE, label: l.say("Восстановить", "Restore"), msg: .Restore })
+            out.push(Item { icon: I_COPY, label: l.say("Копировать", "Copy"), hint: "Ctrl+C", msg: .Copy, gap: true })
+            out.push(Item { icon: I_TRASH, label: l.say("Удалить навсегда", "Delete for good"), hint: "Delete", msg: .Trash, gap: true })
+            return move out
+        }
+        let path = a.selected_path() ?? ""
+        let folder = a.picked == 1 && a.selected is .Some(r) && r < a.rows.len() && a.entries[a.rows[r]].kind == std.sys.FileKind.Dir
+        if folder { out.push(Item { icon: I_PLUS, label: l.say("Открыть в новой вкладке", "Open in a new tab"), msg: .OpenTab(path.clone()) }) }
+        out.push(Item { icon: I_COPY, label: l.say("Копировать", "Copy"), hint: "Ctrl+C", msg: .Copy, gap: !m.many })
+        out.push(Item { icon: I_CUT, label: l.say("Вырезать", "Cut"), hint: "Ctrl+X", msg: .Cut })
+        if !m.many { out.push(Item { icon: I_RENAME, label: l.say("Переименовать…", "Rename…"), hint: "F2", msg: .Rename }) }
+        out.push(Item { icon: I_DOCUMENT, label: l.say("Скопировать путь", "Copy the path"), msg: .CopyPath, gap: true })
+        if folder { out.push(Item { icon: I_MARK, label: l.say("В закладки", "Add to bookmarks"), msg: .AddMark }) }
+        if !m.many { out.push(Item { icon: I_PANE, label: if a.peek { l.say("Спрятать просмотр", "Hide the preview") } else { l.say("Показать просмотр", "Show the preview") }, hint: l.say("Пробел", "Space"), msg: .Peek }) }
+        out.push(Item { icon: I_TRASH, label: l.say("В корзину", "Move to trash"), hint: "Delete", msg: .Trash, gap: true })
+        return move out
+    }
+    if bin {
+        out.push(Item { icon: I_TRASH, label: l.say("Очистить корзину", "Empty the trash"), msg: .EmptyBin, on: !a.entries.is_empty() })
+        return move out
+    }
+    out.push(Item { icon: I_NEW, label: l.say("Новая папка…", "New folder…"), hint: "Ctrl+Shift+N", msg: .NewFolder })
+    out.push(Item { icon: I_PASTE, label: l.say("Вставить", "Paste"), hint: "Ctrl+V", msg: .Paste })
+    out.push(Item { icon: I_PLUS, label: l.say("Новая вкладка", "New tab"), hint: "Ctrl+T", msg: .NewTab, gap: true })
+    out.push(Item { icon: I_TERMINAL, label: l.say("Открыть терминал здесь", "Open a terminal here"), msg: .Terminal })
+    out.push(Item { icon: I_MARK, label: l.say("В закладки", "Add to bookmarks"), hint: "Ctrl+D", msg: .AddMark })
+    out.push(Item { icon: I_DOCUMENT, label: l.say("Скопировать путь", "Copy the path"), msg: .CopyPath })
+    if a.done.can_undo() { out.push(Item { icon: I_RESTORE, label: l.say("Отменить действие", "Undo"), hint: "Ctrl+Z", msg: .Undo, gap: true }) }
+    let eye = if a.opts.show_hidden { l.say("Спрятать скрытые файлы", "Hide hidden files") } else { l.say("Показать скрытые файлы", "Show hidden files") }
+    out.push(Item { icon: I_EYE, label: move eye, hint: "Ctrl+H", msg: .ToggleHidden, gap: true })
+    move out
+}
+
+priv fn menu_item(i: u64, it: Item, k: Ink, mut v: ui.View<Msg>) {
+    let faint = ui.Color.over_srgb(k.pop, k.muted, 0.5)
+    let item = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 6.0, bg: .Some(k.pop), hover_bg: .Some(if it.on { k.pick } else { k.pop }) })
+    let name = v.style(text_style(13.5, 0, if it.on { k.text } else { faint }))
+    let side = v.style(ui.Style { text_align: .Some(.Right), ..text_style(12.0, 0, if it.on { k.muted } else { faint }) })
+    if it.gap && i > 0 {
+        v.col_at("gap", i, ui.Box { h: .Fixed(GAP_H), justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.pop, k.text, 0.09)) }) })
+        }
+    }
+    v.row_at("item", i, ui.Box { h: .Fixed(ITEM_H), align: .Center, gap: 11.0, style: item }) { mut v =>
+        if it.on { v.on_click(it.msg.clone()) }
+        icon("icon", it.icon, 16.0, if it.on { k.mid } else { faint }, mut v)
+        v.text_box("name", it.label, .Fill, .Hug, name)
+        if !it.hint.is_empty() { v.text_box("hint", it.hint, .Hug, .Hug, side) }
+    }
+}
+
+/// The right-click menu, kept inside the window.
+priv fn context_menu(a: App, k: Ink, m: Menu, mut v: ui.View<Msg>) {
+    let items = menu_items(a, m)
+    let h: f32 = 12.0
+    for i in 0..items.len() { h += ITEM_H + (if items[i].gap && i > 0 { GAP_H } else { 0.0 }) }
+    let vp = v.vp()
+    let x = std.num.max(0.0, std.num.min(m.x, vp.w - MENU_W - 6.0))
+    let y = std.num.max(0.0, std.num.min(m.y, vp.h - h - 6.0))
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    let panel = v.style(ui.Style {
+        overlay: true, pad: ui.Insets.all(6.0), radius: 11.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line)
+        shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if a.light { 0.16 } else { 0.42 }
+    })
+    v.col("menu", ui.Box { h: .Fill, style: cover }) { mut v =>
+        // Declared inside: an overlay mutes the shortcuts of everything under it.
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), style: panel }) { mut v =>
+            for i in 0..items.len() { menu_item(i, items[i], k, mut v) }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { .. } => .Send(.Dismiss)
+            .Wheel { .. } => .Take
+            _ => .Pass
+        }
+    }
+}
+
+/// Where the prompt's text field is, for putting the caret there.
+pub fn prompt_field() -> ui.Id { ui.key("window").child("prompt").child("card").child("name") }
+
+priv fn prompt_button(key: str, label: str, box: ui.StyleId, text: ui.StyleId, move msg: Msg, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fixed(110.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: box }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, text)
+    }
+}
+
+priv fn name_prompt(p: Prompt, edit: ui.TextField, k: Ink, lang: fm.Lang, mut v: ui.View<Msg>) {
+    let panel = k.pop
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(panel), border_w: 1.0, border: .Some(k.line) })
+    let title = v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text))
+    let bad = v.style(text_style(12.0, 0, k.danger))
+    let field = v.style(ui.Style { pad: ui.Insets.xy(11.0, 7.0), radius: 8.0, bg: .Some(k.well), border_w: 1.0, border: .Some(k.accent), color: .Some(k.text), font: ui.Font.sized(13.0, 0) })
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(panel), hover_bg: .Some(ui.Color.over_srgb(panel, k.text, 0.08)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(k.accent), hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.12)) })
+    let plain_text = v.style(text_style(13.0, 0, k.text))
+    let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, k.on_accent))
+    let renaming = p.renaming is .Some(_)
+    v.col("prompt", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .SubmitName)
+        v.col("card", ui.Box { w: .Fixed(380.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if renaming { lang.say("Переименовать", "Rename") } else { lang.say("Новая папка", "New folder") }, title)
+            v.text_field("name", lang.say("Имя", "Name"), edit, ui.FieldSpec { style: field }) { move c => .Edit(move c) }
+            if !p.error.is_empty() { v.text("error", p.error, bad) }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
+                prompt_button("ok", if renaming { lang.say("Готово", "Done") } else { lang.say("Создать", "Create") }, main, main_text, .SubmitName, mut v)
+            }
+        }
+    }
+}
+
+/// Asks before deleting for good. Enter does nothing here, so a slip of the finger deletes nothing.
+priv fn erase_prompt(c: Confirm, k: Ink, lang: fm.Lang, mut v: ui.View<Msg>) {
+    let panel = k.pop
+    let red = rgb(0xc43c34)
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(panel), border_w: 1.0, border: .Some(k.line) })
+    let title = v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text))
+    let dim = v.style(text_style(13.0, 0, k.muted))
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(panel), hover_bg: .Some(ui.Color.over_srgb(panel, k.text, 0.08)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(red), hover_bg: .Some(ui.Color.over_srgb(red, k.text, 0.12)) })
+    let plain_text = v.style(text_style(13.0, 0, k.text))
+    let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0)))
+    let (top, rest) = two_lines(c.names[0], 40)
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.col("card", ui.Box { w: .Fixed(400.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if c.all { lang.say("Очистить корзину?", "Empty the trash?") } else { lang.say("Удалить навсегда?", "Delete for good?") }, title)
+            if c.names.len() == 1 {
+                v.text("name", top, dim)
+                if !rest.is_empty() { v.text("rest", rest, dim) }
+            } else { v.text("count", lang.say("Объектов: ${c.names.len()}", "Items: ${c.names.len()}"), dim) }
+            v.text("note", lang.say("Восстановить их будет нельзя.", "This can't be undone."), dim)
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
+                prompt_button("ok", lang.say("Удалить", "Delete"), main, main_text, .Erase, mut v)
+            }
+        }
+    }
+}
+
+
+/// A name that is taken: what to do with it, and with the rest like it.
+priv fn clash_prompt(a: App, q: Ask, k: Ink, mut v: ui.View<Msg>) {
+    let lang = a.lang
+    let n = q.clashes.len()
+    let c: view fm.Clash = q.clashes[0]
+    let folders: u64 = 0
+    for x in q.clashes { if x.both_folders() { folders += 1 } }
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line) })
+    let title = v.style(text_style(15.5, ui.FACE_SEMIBOLD, k.text))
+    let dim = v.style(text_style(13.0, 0, k.mid))
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(k.accent), hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.12)) })
+    let plain_text = v.style(text_style(13.0, 0, k.text))
+    let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, k.on_accent))
+    v.col("clash", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .Resolve(.KeepBoth))
+        v.col("card", ui.Box { w: .Fixed(520.0), gap: 10.0, style: card }) { mut v =>
+            v.text("title", if n == 1 { shorten(lang.say("Здесь уже есть «${c.name}»", "“${c.name}” is already here"), 54) } else { lang.say("Здесь уже есть файлы с такими именами: $n", "$n names are already taken here") }, title)
+            if n == 1 && folders == 0 {
+                v.text("old", lang.say("Здесь: ${human_size(c.old_size, lang)}, ${human_date(c.old_modified_ns, a.zone, lang)}", "Here: ${human_size(c.old_size, lang)}, ${human_date(c.old_modified_ns, a.zone, lang)}"), dim)
+                v.text("new", lang.say("Новый: ${human_size(c.new_size, lang)}, ${human_date(c.new_modified_ns, a.zone, lang)}", "New: ${human_size(c.new_size, lang)}, ${human_date(c.new_modified_ns, a.zone, lang)}"), dim)
+            } else if n > 1 {
+                for i in 0..std.num.min(n, 4) { v.text_box(["n0", "n1", "n2", "n3"][i], shorten(q.clashes[i].name, 60), .Fill, .Hug, dim) }
+                if n > 4 { v.text("more", lang.say("и ещё ${n - 4}", "and ${n - 4} more"), dim) }
+            }
+            if folders > 0 { v.text("merge", lang.say("Папки объединятся, одинаковые файлы в них заменятся.", "Folders will be merged, and files in them replaced."), dim) }
+            v.spacer("gap", .Fill, .Fixed(4.0))
+            v.row("buttons", ui.Box { gap: 6.0, justify: .End }) { mut v =>
+                prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
+                prompt_button("skip", lang.say("Пропустить", "Skip"), plain, plain_text, .Resolve(.Skip), mut v)
+                prompt_button("replace", if folders == n { lang.say("Объединить", "Merge") } else { lang.say("Заменить", "Replace") }, plain, plain_text, .Resolve(.Replace), mut v)
+                prompt_button("both", lang.say("Оставить оба", "Keep both"), main, main_text, .Resolve(.KeepBoth), mut v)
+            }
+        }
+    }
+}

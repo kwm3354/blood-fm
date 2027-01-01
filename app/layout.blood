@@ -1,62 +1,184 @@
-/// Where rows and tiles are, for drawing, the mouse and the keyboard alike.
+/// Where everything in the window is, for drawing, the mouse and the keyboard alike.
 namespace fm.app
 
 /// The part of the window that shows files. The window can be resized, so messages carry it.
 @derive(Copy, Eq)
 pub struct Area { pub w: f32, pub h: f32 }
 
-pub const TILE_W: f32 = 136.0
-pub const TILE_H: f32 = 140.0
-/// The files start this far from the sidebar.
-const LIST_PAD: f32 = 8.0
+const TABS_H: f32 = 40.0
+const BAR_H: f32 = 52.0
+/// The column titles, which only a list has.
+const HEAD_H: f32 = 28.0
+const FOOT_H: f32 = 34.0
+const SIDE_W: f32 = 212.0
+/// The details of the chosen file on the right.
+const PANE_W: f32 = 268.0
+const SIZE_W: f32 = 118.0
+const DATE_W: f32 = 150.0
+
+/// Names matter most: in a narrow list the date goes first and the size after it.
+priv fn shows_date(w: f32) -> bool { w >= 460.0 }
+priv fn shows_size(w: f32) -> bool { w >= 300.0 }
+
+/// What is left for the name in a list `w` wide.
+pub fn name_room(w: f32) -> f32 {
+    w - 20.0 - PIC_W - 18.0 - (if shows_size(w) { SIZE_W + 12.0 } else { 0.0 }) - (if shows_date(w) { DATE_W + 12.0 } else { 0.0 })
+}
+/// The picture or icon at the start of a list row.
+const PIC_W: f32 = 30.0
+const PIC_H: f32 = 24.0
+pub const ROW_H: f32 = 32.0
+/// A day heading above a row.
+pub const DAY_H: f32 = 42.0
+/// Tile widths to choose from.
+pub const TILES: [f32; 5] = [112.0, 144.0, 180.0, 232.0, 288.0]
+/// The files start this far from the sidebar. On the right the scroll bar takes as much.
+const LIST_PAD: f32 = 10.0
 
 /// A list is a grid with one column.
 @derive(Copy)
 pub struct Lay { pub cols: u64, pub cell_w: f32, pub line_h: f32 }
 
-pub fn lay(grid: bool, area: Area) -> Lay {
+pub fn lay(grid: bool, area: Area, tile: f32) -> Lay {
     if !grid { return Lay { cols: 1, cell_w: area.w, line_h: ROW_H } }
-    let fit = (area.w / TILE_W).to_u64()
+    let fit = (area.w / tile).to_u64()
     let cols = if fit == 0 { 1 } else { fit }
-    Lay { cols, cell_w: area.w / cols.to_f32(), line_h: TILE_H }
+    Lay { cols, cell_w: area.w / cols.to_f32(), line_h: (tile * 0.62).round() + 54.0 }
 }
 
 pub fn Lay.lines(l: Lay, n: u64) -> u64 { (n + l.cols - 1) / l.cols }
 
+pub fn App.lay(a: App) -> Lay { lay(a.grid, a.area, TILES[a.zoom]) }
+
+/// Where the files begin, from the top of the window.
+pub fn App.top(a: App) -> f32 { (if a.tabs.len() > 1 { TABS_H } else { 0.0 }) + BAR_H + (if a.grid { 0.0 } else { HEAD_H }) }
+
+/// The room for files in a window of this size.
+pub fn App.area_in(a: App, window: ui.Size) -> Area {
+    let pane = if a.peek { PANE_W } else { 0.0 }
+    Area { w: std.num.max(window.w - SIDE_W - LIST_PAD * 2.0 - pane, 1.0), h: std.num.max(window.h - a.top() - FOOT_H, ROW_H) }
+}
+
+/// How many day headings are at or above `row`.
+pub fn App.heads_to(a: App, row: u64) -> u64 {
+    if a.grid { return 0 }
+    let lo: u64 = 0
+    let hi = a.heads.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.heads[mid].row <= row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The top of `row` among the files, scrolling aside. Its heading, if any, is above that.
+pub fn App.y_of(a: App, row: u64) -> f32 {
+    let l = a.lay()
+    (row / l.cols).to_f32() * l.line_h + a.heads_to(row).to_f32() * DAY_H
+}
+
+pub fn App.full_h(a: App) -> f32 {
+    let l = a.lay()
+    l.lines(a.rows.len()).to_f32() * l.line_h + (if a.grid { 0.0 } else { a.heads.len().to_f32() * DAY_H })
+}
+
+/// The first row whose bottom is below `y`.
+pub fn App.row_below(a: App, y: f32) -> u64 {
+    let l = a.lay()
+    let lo: u64 = 0
+    let hi = l.lines(a.rows.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.y_of(mid * l.cols) + l.line_h <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo * l.cols
+}
+
 /// The rows on screen: from the first up to, not including, the second.
 pub fn App.on_screen(a: App) -> (u64, u64) {
-    let l = lay(a.grid, a.area)
-    let first = (a.scroll / l.line_h).to_u64() * l.cols
+    let l = a.lay()
+    let first = a.row_below(a.scroll)
     let last = first + ((a.area.h / l.line_h).to_u64() + 2) * l.cols
     (std.num.min(first, a.rows.len()), std.num.min(last, a.rows.len()))
 }
 
 /// The row under a window point.
 pub fn App.row_at(a: App, x: f32, y: f32) -> Option<u64> {
-    let l = lay(a.grid, a.area)
+    let l = a.lay()
     let cx = x - SIDE_W - LIST_PAD
-    let cy = y - BAR_H - HEAD_H
+    let cy = y - a.top()
     if cx < 0.0 || cy < 0.0 || cx >= a.area.w || cy >= a.area.h { return .None }
     let col = std.num.min((cx / l.cell_w).to_u64(), l.cols - 1)
-    let row = ((cy + a.scroll) / l.line_h).to_u64() * l.cols + col
-    if row < a.rows.len() { .Some(row) } else { .None }
+    let row = a.row_below(cy + a.scroll) + col
+    if row < a.rows.len() && a.y_of(row) <= cy + a.scroll { .Some(row) } else { .None }
 }
 
 /// Whether a window point is between tiles: beside a picture, or below its name.
 pub fn App.in_gap(a: App, x: f32, y: f32) -> bool {
-    let l = lay(a.grid, a.area)
+    let l = a.lay()
     let cx = x - SIDE_W - LIST_PAD
-    let cy = y - BAR_H - HEAD_H + a.scroll
+    let cy = y - a.top() + a.scroll
     let inside_x = cx - (cx / l.cell_w).floor() * l.cell_w
     let inside_y = cy - (cy / l.line_h).floor() * l.line_h
     inside_x < 10.0 || inside_x > l.cell_w - 10.0 || inside_y < 5.0 || inside_y > l.line_h - 8.0
 }
 
-/// The sidebar folder under a window point.
+const SIDE_TOP: f32 = 10.0
+const PLACE_H: f32 = 32.0
+const DISK_H: f32 = 44.0
+const TITLE_H: f32 = 34.0
+
+/// One line of the sidebar: a place, or a section title above the next one.
+@derive(Copy)
+pub struct SideRow { pub y: f32, pub h: f32, pub place: Option<u64>, pub section: u8 = 0 }
+
+/// 0 is the standard folders, 1 bookmarks, 2 disks, 3 the trash, which stays at the bottom.
+pub fn Place.section(p: Place) -> u8 {
+    match p.kind { .Mark => 1, .Disk => 2, .Stick => 2, .Bin => 3, _ => 0 }
+}
+
+priv fn side_rows(places: Vec<Place>) -> Vec<SideRow> {
+    let out: Vec<SideRow> = []
+    let y: f32 = 0.0
+    let last: u8 = 0
+    for i in 0..places.len() {
+        let s = places[i].section()
+        if s == 3 { continue }
+        if s != last {
+            out.push(SideRow { y, h: TITLE_H, place: .None, section: s })
+            y += TITLE_H
+            last = s
+        }
+        let h = if places[i].size > 0 && !places[i].path.is_empty() { DISK_H } else { PLACE_H }
+        out.push(SideRow { y, h, place: .Some(i) })
+        y += h
+    }
+    move out
+}
+
+/// The height the sidebar has for everything but the trash.
+pub fn App.side_h(a: App) -> f32 { std.num.max(a.window_h() - SIDE_TOP - PLACE_H - 16.0, PLACE_H) }
+
+pub fn App.window_h(a: App) -> f32 { a.area.h + a.top() + FOOT_H }
+
+/// How far the sidebar can scroll.
+pub fn App.side_most(a: App) -> f32 {
+    let rows = side_rows(a.places)
+    if rows.is_empty() { return 0.0 }
+    std.num.max(rows[rows.len() - 1].y + rows[rows.len() - 1].h - a.side_h(), 0.0)
+}
+
+/// The sidebar place under a window point.
 pub fn App.place_at(a: App, x: f32, y: f32) -> Option<u64> {
-    if x < 0.0 || x >= SIDE_W || y < 40.0 { return .None }
-    let i = ((y - 40.0) / 34.0).to_u64()
-    if i < a.places.len() { .Some(i) } else { .None }
+    if x < 0.0 || x >= SIDE_W || y < SIDE_TOP { return .None }
+    if y >= SIDE_TOP + a.side_h() {
+        if y < a.window_h() - PLACE_H - 10.0 { return .None }
+        for i in 0..a.places.len() { if a.places[i].kind == PlaceKind.Bin { return .Some(i) } }
+        return .None
+    }
+    let at = y - SIDE_TOP + a.side_scroll
+    for r in side_rows(a.places) { if at >= r.y && at < r.y + r.h { return r.place } }
+    .None
 }
 
 /// A rectangle being drawn with the mouse, in the coordinates of the files, scrolling included.
@@ -64,31 +186,60 @@ pub fn App.place_at(a: App, x: f32, y: f32) -> Option<u64> {
 pub struct Band { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
 
 pub fn App.band_to(a: App, from: Press, x: f32, y: f32) -> Band {
+    let left = SIDE_W + LIST_PAD
     Band {
-        x0: std.num.min(from.x, x) - SIDE_W - LIST_PAD, x1: std.num.max(from.x, x) - SIDE_W - LIST_PAD
-        y0: std.num.min(from.y + from.scroll, y + a.scroll) - BAR_H - HEAD_H
-        y1: std.num.max(from.y + from.scroll, y + a.scroll) - BAR_H - HEAD_H
+        x0: std.num.min(from.x, x) - left, x1: std.num.max(from.x, x) - left
+        y0: std.num.min(from.y + from.scroll, y + a.scroll) - a.top()
+        y1: std.num.max(from.y + from.scroll, y + a.scroll) - a.top()
     }
 }
 
-pub fn Band.covers(b: Band, row: u64, l: Lay) -> bool {
+pub fn App.covered(a: App, b: Band, row: u64) -> bool {
+    let l = a.lay()
     let x = (row % l.cols).to_f32() * l.cell_w
-    let y = (row / l.cols).to_f32() * l.line_h
+    let y = a.y_of(row)
     x < b.x1 && x + l.cell_w > b.x0 && y < b.y1 && y + l.line_h > b.y0
+}
+
+/// The scroll bar's thumb: its top and height within the height of the files. None when all fits.
+pub fn App.thumb(a: App) -> Option<(f32, f32)> {
+    let full = a.full_h()
+    if full <= a.area.h + 0.5 { return .None }
+    let h = std.num.max(a.area.h * a.area.h / full, 32.0)
+    .Some(((a.area.h - h) * a.scroll / (full - a.area.h), h))
 }
 
 /// A file name in at most two lines of `per` letters, keeping its end, where the extension is.
 pub fn two_lines(name: str, per: u64) -> (str, str) {
-    let starts: Vec<u64> = []
-    for i in 0..name.len() {
-        // Every letter starts with a byte that isn't a UTF-8 continuation.
-        if (name.byte(i) & 0xc0) != 0x80 { starts.push(i) }
-    }
+    let starts = letter_starts(name)
     let n = starts.len()
     if n <= per { return (name.clone(), "") }
-    let cut = starts[per]
-    if n <= per * 2 { return (name[0..cut].clone(), name[cut..name.len()].clone()) }
-    let head = starts[per + per / 2 - 1]
+    // Between words when one ends in the second half of the line, so that none is torn.
+    let first = per
+    for i in per / 2..per + 1 {
+        if i == 0 { continue }
+        let b = name.byte(starts[i] - 1)
+        if (b == 32 || b == 45 || b == 95) && (n - i <= per || n > per * 2) { first = i }
+    }
+    let cut = starts[first]
+    let top = name[0..cut].trim()
+    if n - first <= per { return (top.clone(), name[cut..name.len()].clone()) }
+    let head = starts[first + per / 2 - 1]
     let tail = starts[n - per / 2]
-    (name[0..cut].clone(), "${name[cut..head]}…${name[tail..name.len()]}")
+    (top.clone(), "${name[cut..head]}…${name[tail..name.len()]}")
+}
+
+/// Where each letter begins: a byte that isn't a UTF-8 continuation.
+priv fn letter_starts(name: str) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    for i in 0..name.len() { if (name.byte(i) & 0xc0) != 0x80 { starts.push(i) } }
+    move starts
+}
+
+/// `name` with its middle left out so that about `keep` letters remain, the end among them.
+pub fn shorten(name: str, keep: u64) -> str {
+    let starts = letter_starts(name)
+    if starts.len() <= keep || keep < 4 { return name.clone() }
+    let tail = std.num.min(keep / 3, 12)
+    "${name[0..starts[keep - tail - 1]]}…${name[starts[starts.len() - tail]..name.len()]}"
 }

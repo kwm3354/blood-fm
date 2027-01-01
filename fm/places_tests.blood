@@ -1,0 +1,225 @@
+namespace fm
+
+/// One `lsblk` line; `more` is added to, or replaces nothing in, the common fields.
+priv fn line(path: str, kind: str, fs: str, size: u64, mounts: str, more: str) -> str {
+    let fs_json = if fs.is_empty() { "null" } else { "\"${fs}\"" }
+    "{\"path\":\"${path}\",\"type\":\"${kind}\",\"fstype\":${fs_json},\"size\":${size},\"mountpoints\":[${mounts}]${more}}"
+}
+
+priv fn lsblk(lines: Vec<str>) -> str { "{\n\"blockdevices\": [${std.text.join(lines, ",")}]\n}" }
+
+priv fn disk_names(disks: Vec<Disk>) -> str {
+    let out: Vec<str> = []
+    for d in disks { out.push(d.name.clone()) }
+    std.text.join(out, ",")
+}
+
+const PLAIN: str = ",\"rm\":false,\"hotplug\":false,\"label\":null,\"fsavail\":null"
+const USB: str = ",\"rm\":true,\"hotplug\":true,\"label\":\"STICK\",\"fsavail\":5,\"pkname\":\"sdb\""
+
+test "a disk shared with Windows shows the system and the file partitions only" {
+    let text = lsblk([
+        line("/dev/loop0", "loop", "squashfs", 4096, "\"/snap/bare/5\"", PLAIN)
+        line("/dev/sda", "disk", "", 1000204886016, "null", PLAIN)
+        line("/dev/sda1", "part", "vfat", 104857600, "\"/boot/efi\"", "${PLAIN},\"parttype\":\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"")
+        line("/dev/sda2", "part", "", 16777216, "null", "${PLAIN},\"parttype\":\"e3c9e316-0b5c-4db8-817d-f92df00215ae\"")
+        line("/dev/sda3", "part", "ntfs", 135715156992, "null", ",\"label\":\"Windows\",\"parttype\":\"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\"")
+        line("/dev/sda4", "part", "ntfs", 597688320, "null", "${PLAIN},\"parttype\":\"DE94BBA4-06D1-4D40-A16A-BFD50179D6AC\"")
+        line("/dev/sda5", "part", "ntfs", 340676050944, "null", "${PLAIN},\"parttype\":\"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\"")
+        line("/dev/sda6", "part", "ext4", 523089477632, "\"/var/snap/x\",\"/\"", ",\"label\":\"root\",\"fsavail\":35592773632")
+        line("/dev/sda7", "part", "swap", 1073741824, "\"[SWAP]\"", PLAIN)
+    ])
+    let d = parse_disks(text, .Ru)
+    assert disk_names(d) == "Система,Windows,Диск 317 ГБ"
+    assert d[0].system && d[0].mount == "/" && d[0].free == 35592773632 && d[0].size == 523089477632
+    assert d[2].device == "/dev/sda5" && d[2].mount == "" && !d[2].removable && !d[2].system
+    assert disk_names(parse_disks(text, .En)) == "System,Windows,Disk 317 GB"
+}
+
+test "sticks and discs are removable, and an empty drive is hidden" {
+    let d = parse_disks(lsblk([
+        line("/dev/sdb", "disk", "", 8000000000, "null", ",\"rm\":true,\"hotplug\":true")
+        line("/dev/sdb1", "part", "vfat", 8000000000, "\"/media/me/STICK\"", USB)
+        line("/dev/sr0", "rom", "iso9660", 734003200, "null", ",\"rm\":true,\"label\":null")
+        line("/dev/sr1", "rom", "", 1073741312, "null", ",\"rm\":true")
+    ]), .En)
+    assert disk_names(d) == "STICK,Disk 700 MB"
+    assert d[0].removable && d[0].mount == "/media/me/STICK" && d[0].free == 5 && d[1].removable
+}
+
+test "a stick without partitions shows, an installer stick shows once" {
+    let whole = line("/dev/sdb", "disk", "iso9660", 8000000000, "null", ",\"rm\":true,\"label\":\"INSTALL\"")
+    assert parse_disks(lsblk([whole.clone()]), .En)[0].device == "/dev/sdb"
+    let both = parse_disks(lsblk([whole.clone(), line("/dev/sdb1", "part", "iso9660", 4000000000, "null", USB)]), .En)
+    assert both.len() == 1 && both[0].device == "/dev/sdb1"
+}
+
+test "locked and grouped disks show through what is inside them" {
+    let inside = line("/dev/mapper/data", "crypt", "ext4", 2000000000000, "\"/mnt/data\"", PLAIN)
+    let d = parse_disks(lsblk([
+        line("/dev/sda1", "part", "crypto_LUKS", 2000000000000, "null", PLAIN)
+        line("/dev/sda2", "part", "LVM2_member", 2000000000000, "null", PLAIN)
+        line("/dev/sda3", "part", "ext4", 1000000000, "\"/boot\"", PLAIN)
+        line("/dev/sda4", "part", "ntfs", 1000000000, "null", ",\"label\":\"Recovery\"")
+        line("/dev/sda5", "part", "ext4", 1000000000, "\"/home\"", PLAIN)
+        inside.clone()
+        inside.clone()
+    ]), .En)
+    assert disk_names(d) == "Disk 1.8 TB" && d[0].mount == "/mnt/data"
+}
+
+test "text that is not a disk list gives no disks" {
+    assert parse_disks("", .En).is_empty()
+    assert parse_disks("lsblk: unknown column", .En).is_empty()
+    assert parse_disks("{\"blockdevices\": [{\"path\": 5}]}", .En).is_empty()
+    assert parse_disks("{\"blockdevices\": []}", .En).is_empty()
+}
+
+test "the mounted folder is read only from a sentence that is surely understood" {
+    assert mounted_at("Mounted /dev/sdb1 at /media/me/My at home\n") == "/media/me/My at home"
+    assert mounted_at("Mounted /dev/sdb1 at /media/me/STICK.\n") == ""
+    assert mounted_at("Подключено /dev/sdb1 в /media/me/STICK") == ""
+    assert mounted_at("") == ""
+}
+
+test "udisksctl refusals become short reasons" {
+    let start = "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error."
+    assert mount_problem("${start}NotAuthorizedCanObtain: Not authorized to perform operation", .En) == "administrator rights are needed"
+    assert mount_problem("${start}DeviceBusy: Error unmounting /dev/sdb1: target is busy", .En).contains("busy")
+    assert mount_problem("${start}Failed: The disk contains an unclean file system (0, 0).", .Ru).contains("Windows")
+    assert mount_problem("${start}Failed: wrong fs type, bad option, bad superblock on /dev/sdb1", .En).contains("damaged")
+    assert mount_problem("что-то новое", .Ru) == "неизвестная ошибка"
+}
+
+test "udisksctl is never left waiting for a password" {
+    for args in [mount_args("/dev/sdb1"), unmount_args("/dev/sdb1"), eject_args("/dev/sdb1")] {
+        assert args.contains("--no-user-interaction") && args.contains("/dev/sdb1")
+    }
+}
+
+const MARKS: str = "file:///home/me/My%20Files\nsftp://me@host/srv Server\nfile:///data/%D0%9A%D0%B8%D0%BD%D0%BE Films and shows\nfile:///\n"
+
+priv fn mark_names(text: str) -> str {
+    let out: Vec<str> = []
+    for b in parse_bookmarks(text) { out.push("${b.path}=${b.name}") }
+    std.text.join(out, ",")
+}
+
+test "bookmarks are read with their labels or folder names" {
+    assert mark_names(MARKS) == "/home/me/My Files=My Files,/data/Кино=Films and shows,/=/"
+    assert parse_bookmarks("").is_empty()
+    assert parse_bookmarks("file:///bad%ZZ\nfile://server/share\n\nnonsense").is_empty()
+    assert mark_names("file:///a/b/\r\n") == "/a/b=b"
+}
+
+test "adding a bookmark encodes it, and never adds it twice" {
+    let t = add_bookmark("sftp://host/x", "/data/50% Кино #1")
+    assert t == "sftp://host/x\nfile:///data/50%25%20%D0%9A%D0%B8%D0%BD%D0%BE%20%231\n"
+    assert mark_names(t) == "/data/50% Кино #1=50% Кино #1"
+    assert add_bookmark(t, "/data/50% Кино #1") == t
+    assert add_bookmark("", "/a") == "file:///a\n"
+}
+
+test "removing and renaming leave every other line as it was" {
+    assert remove_bookmark(MARKS, "/data/Кино") == "file:///home/me/My%20Files\nsftp://me@host/srv Server\nfile:///\n"
+    assert remove_bookmark(MARKS, "/nowhere") == MARKS
+    let t = rename_bookmark(MARKS, "/home/me/My Files", " Work\nstuff ")
+    assert t == MARKS.replace("My%20Files\n", "My%20Files Work stuff\n")
+    assert rename_bookmark(t, "/home/me/My Files", "") == MARKS
+}
+
+test "moving a bookmark steps over lines of other programs" {
+    let t = move_bookmark(MARKS, "/data/Кино", true)
+    assert mark_names(t) == "/data/Кино=Films and shows,/home/me/My Files=My Files,/=/"
+    assert t.lines()[1] == "sftp://me@host/srv Server"
+    assert move_bookmark(t, "/data/Кино", false) == MARKS
+    assert move_bookmark(MARKS, "/home/me/My Files", true) == MARKS
+    assert move_bookmark(MARKS, "/", false) == MARKS
+    assert move_bookmark(MARKS, "/nowhere", false) == MARKS
+}
+
+test "permissions are written as ls writes them" {
+    // 33261 is a regular file with 0755, as the system reports it.
+    assert access_text(33261) == "rwxr-xr-x" && octal_text(33261) == "755"
+    assert access_text(0) == "---------" && octal_text(0) == "000"
+    // 0o4755, 0o1777 and 0o2640.
+    assert access_text(2541) == "rwsr-xr-x" && octal_text(2541) == "4755"
+    assert access_text(1023) == "rwxrwxrwt" && octal_text(1023) == "1777"
+    assert access_text(1440) == "rw-r-S---" && octal_text(1440) == "2640"
+}
+
+test "facts of a file, a folder and a link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/a.txt", "12345")?
+        std.sys.Fs.symlink("/d/nowhere", "/d/link")?
+        let f = read_facts("/d/a.txt")?
+        assert f.kind == std.sys.FileKind.File && f.size == 5 && f.target == "" && f.access == ""
+        assert read_facts("/d")?.kind == std.sys.FileKind.Dir
+        let l = read_facts("/d/link")?
+        assert l.kind == std.sys.FileKind.Symlink && l.target == "/d/nowhere"
+        assert (try read_facts("/d/missing")).is_err()
+        assert count_items("/d")? == 2
+    }
+}
+
+test "owners and times come from stat" {
+    let .Some(o) = parse_ownership("1700000000\n1600000000\n1000\n100\nme\nUNKNOWN\n") else { assert false; return }
+    assert o.accessed_ns == 1700000000000000000 && o.created_ns == .Some(1600000000000000000)
+    assert o.uid == 1000 && o.gid == 100 && o.user == "me" && o.group == ""
+    let .Some(old) = parse_ownership("99999999999999\n0\n0\n0\nroot\nroot\n") else { assert false; return }
+    assert old.created_ns.is_none() && old.accessed_ns == 9000000000000000000
+    assert parse_ownership("").is_none() && parse_ownership("a\nb\nc\nd\ne\nf\n").is_none()
+}
+
+priv fn seed_tree() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/m/a/deep")?
+    std.sys.Fs.make_dir_all("/m/b")?
+    std.sys.Fs.make_dir_all("/big")?
+    std.sys.write_text("/big/huge", "0123456789")?
+    std.sys.write_text("/m/one", "1")?
+    std.sys.write_text("/m/a/two", "22")?
+    std.sys.write_text("/m/a/deep/three", "333")?
+    std.sys.Fs.symlink("/big", "/m/b/out")?
+    std.sys.Fs.symlink("/m", "/m/b/loop")?
+}
+
+test "a folder is measured bit by bit, without following links" {
+    provide { std.sys.MemFs } {
+        seed_tree()?
+        let m = Measure.new("/m")
+        let calls: u64 = 1
+        while !m.step(1) && calls < 100 { calls += 1 }
+        assert m.done && calls > 10 && calls < 100
+        assert m.bytes == 6 && m.files == 5 && m.folders == 3 && m.unread == 0
+        let quick = Measure.new("/m")
+        assert quick.step(1000) && quick.bytes == 6 && quick.files == 5
+        assert quick.step(1000) && quick.bytes == 6
+    }
+}
+
+test "measuring a file, a link, and what is gone" {
+    provide { std.sys.MemFs } {
+        seed_tree()?
+        let file = Measure.new("/m/a/two")
+        assert file.step(9) && file.bytes == 2 && file.files == 1 && file.folders == 0
+        let link = Measure.new("/m/b/out")
+        assert link.step(9) && link.bytes == 0 && link.files == 1
+        let gone = Measure.new("/missing")
+        assert gone.step(9) && gone.unread == 1 && gone.files == 0
+        // The folder disappears after it was seen but before it is opened.
+        let m = Measure.new("/m/a")
+        assert !m.step(1)
+        std.sys.Fs.remove_tree("/m/a")?
+        assert m.step(9) && m.unread == 1 && m.bytes == 0
+    }
+}
+
+test "a file with two names takes up its space once" {
+    provide { std.sys.MemFs } {
+        seed_tree()?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/m/one"), std.path.OsPath.from_str("/m/uno"))?
+        let m = Measure.new("/m")
+        assert m.step(1000) && m.bytes == 6 && m.files == 6
+    }
+}

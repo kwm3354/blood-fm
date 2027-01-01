@@ -641,6 +641,9 @@ pub extern service WindowHost {
     fn watch_dir(path: [u8]) -> u64 = "blood_ui_watch_dir"
     /// Whether that folder has changed since the last call.
     fn dir_changed() -> u64 = "blood_ui_dir_changed"
+    /// What changed in the system since the last call, announced by an F12 key press: 1 is disks, 2 is
+    /// the desktop's settings.
+    fn system_changed() -> u64 = "blood_ui_system_changed"
     /// Keeps a file list on the clipboard without a window until another program copies something.
     fn clipboard_hold(list: [u8]) -> u64 = "blood_ui_clipboard_hold"
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"
