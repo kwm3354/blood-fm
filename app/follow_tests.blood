@@ -1,0 +1,75 @@
+namespace fm.app
+
+priv fn fifty() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d")?
+    for i in 10..60 { std.sys.write_text("/d/f$i", "x")? }
+    let a = App.new("/d")
+    a.area = Area { w: 856.0, h: 300.0 }
+    a.load()
+    move a
+}
+
+test "a change on the disk keeps the choice and the files on screen" {
+    provide { std.sys.MemFs } {
+        let a = fifty()?
+        update(mut a, .Select(20))
+        update(mut a, .Extend(22))
+        update(mut a, .Scroll { dy: ROW_H * 15.0 + 7.0, view: a.area })
+        for n in ["a1", "a2", "a3"] { std.sys.write_text("/d/$n", "new")? }
+        std.sys.Fs.remove("/d/f31")?
+        a.stale = true
+        a.catch_up()
+        assert !a.stale && a.rows.len() == 52
+        assert a.scroll == ROW_H * 18.0 + 7.0
+        assert a.picked == 2 && a.picked_paths()[0] == "/d/f30" && a.picked_paths()[1] == "/d/f32"
+        assert a.name_at(a.selected ?? 999) == "f32" && a.name_at(a.anchor) == "f30"
+    }
+}
+
+test "at the top new files come into view" {
+    provide { std.sys.MemFs } {
+        let a = fifty()?
+        std.sys.write_text("/d/a1", "new")?
+        a.stale = true
+        a.catch_up()
+        assert a.scroll == 0.0 && a.name_at(0) == "a1" && a.picked == 0
+    }
+}
+
+test "the list stays still while the button is down" {
+    provide { std.sys.MemFs } {
+        let a = fifty()?
+        update(mut a, .Press { x: 300.0, y: 120.0, row: .Some(3), extend: false, toggle: false, view: a.area })
+        std.sys.write_text("/d/a1", "new")?
+        a.stale = true
+        a.catch_up()
+        assert a.rows.len() == 50
+        update(mut a, .Release { x: 300.0, y: 120.0, copy: false })
+        a.catch_up()
+        assert a.rows.len() == 51 && a.picked_paths()[0] == "/d/f13"
+    }
+}
+
+test "the folder disappearing says so instead of showing old files" {
+    provide { std.sys.MemFs } {
+        let a = fifty()?
+        std.sys.Fs.remove_tree("/d")?
+        a.stale = true
+        a.catch_up()
+        assert a.rows.is_empty() && !a.status.is_empty()
+    }
+}
+
+test "a file that is still being written gets its preview later" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/a.png", "x")?
+        let a = App.new("/p")
+        a.load()
+        let t = a.entries[0].modified_ns
+        a.clock = t + 1_000_000_000
+        assert a.wanted().is_empty() && a.settling
+        a.clock = t + 3_000_000_000
+        assert !a.wanted().is_empty() && !a.settling
+    }
+}

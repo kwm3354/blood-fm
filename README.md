@@ -37,6 +37,7 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 - List and tiles, with previews of photos, videos and PDFs.
 - Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
 - Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
+- The list updates by itself when files in the open folder change.
 - New folder, rename, trash with restore and empty, right-click menu.
 - Search in the current folder, and sorting that puts `file 2` before `file 10`.
 - English and Russian interface, chosen by the system language.
@@ -77,6 +78,7 @@ Tests: `blood test fm app`.
 ## Not there yet
 
 - Wayland: the file clipboard and drag and drop work only on X11.
+- On a network drive, changes made from another computer show up only after `F5`.
 - The preview cache, `~/.cache/blood-fm`, is never cleaned up.
 - No previews for docx files and archives.
 - Folders are read on the main thread, so a slow network disk can freeze the window.

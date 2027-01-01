@@ -152,6 +152,14 @@ pub struct App {
     pub trash: Vec<str> = []
     /// A paste waiting to be started.
     pub start: Option<fm.JobSpec> = .None
+    /// The folder's own modification time just before it was last read.
+    pub read_at: i64 = 0
+    /// The folder has changed on the disk since.
+    pub stale: bool = false
+    /// The time now, or 0 when nobody tells.
+    pub clock: i64 = 0
+    /// A preview waits for its file to stop changing.
+    pub settling: bool = false
     pub jobs: Vec<Running> = []
 }
 
@@ -212,9 +220,34 @@ priv fn mark_to(mut a: App, row: u64) {
     a.selected = .Some(row)
 }
 
+priv fn App.dir_time(a: App) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(a.hist.current)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Rereads the folder if it has changed, but never while the mouse button is down: rows would move
+/// from under the pointer.
+pub fn App.catch_up(mut a: App) needs { std.sys.Fs } {
+    if a.stale && a.press is .None { a.reload() }
+}
+
+/// For a change that came after the folder was read but before anyone watched it.
+pub fn App.check(mut a: App) needs { std.sys.Fs } {
+    if a.dir_time() != a.read_at { a.stale = true }
+}
+
+pub fn App.name_at(a: App, row: u64) -> str { if row < a.rows.len() { a.entries[a.rows[row]].name.clone() } else { "" } }
+
+priv fn App.row_named(a: App, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for r in 0..a.rows.len() { if a.entries[a.rows[r]].name == name { return .Some(r) } }
+    .None
+}
+
 /// Rereads the current folder. A failure shows in the status line and leaves the list empty.
 pub fn App.load(mut a: App) needs { std.sys.Fs } {
     a.status = ""
+    a.stale = false
+    a.read_at = a.dir_time()
     a.entries = try { fm.read_dir(a.hist.current)? } catch {
         std.sys.IoError { kind, .. } => {
             // The trash folder appears with the first deleted file.
@@ -225,22 +258,37 @@ pub fn App.load(mut a: App) needs { std.sys.Fs } {
     relist(mut a)
 }
 
-/// Rereads the folder, keeping what was chosen.
+/// Rereads the folder, keeping what was chosen and the files that were on screen.
 pub fn App.reload(mut a: App) needs { std.sys.Fs } {
     let kept: Map<str, bool> = Map.new()
     for row in 0..a.rows.len() {
         if a.marks[row] { kept.insert(a.entries[a.rows[row]].name.clone(), true) }
     }
+    let cursor = if a.selected is .Some(r) { a.name_at(r) } else { "" }
+    let anchor = a.name_at(a.anchor)
+    let old = lay(a.grid, a.area)
+    let line = (a.scroll / old.line_h).to_u64()
+    // At the very top new files should show up, so nothing holds the list there.
+    let top = if a.scroll > 0.0 { a.name_at(line * old.cols) } else { "" }
+    let within = a.scroll - line.to_f32() * old.line_h
     let note = a.status.clone()
     a.load()
     if a.status.is_empty() { a.status = move note }
-    if kept.len() == 0 { return }
     for row in 0..a.rows.len() {
         if kept.contains(a.entries[a.rows[row]].name) {
             mark(mut a, row, true)
             a.selected = .Some(row)
             a.anchor = row
         }
+    }
+    if a.row_named(cursor) is .Some(r) {
+        a.selected = .Some(r)
+        if a.row_named(anchor) is .Some(from) { a.anchor = from }
+    }
+    if a.row_named(top) is .Some(r) {
+        let l = lay(a.grid, a.area)
+        a.scroll = (r / l.cols).to_f32() * l.line_h + within
+        clamp_scroll(mut a)
     }
 }
 

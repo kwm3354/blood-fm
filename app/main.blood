@@ -133,6 +133,18 @@ priv fn call_workers(dir: str, mut called: Vec<u64>) needs { std.sys.Fs, std.sys
     }
 }
 
+/// Keeps the list up to date with the disk, and watches the folder that is open now.
+priv fn follow(mut a: App, mut watching: str, again: bool) needs { std.sys.Fs, ui.WindowHost } {
+    if ui.WindowHost.dir_changed() == 1 { a.stale = true }
+    if again || a.hist.current != watching {
+        watching = a.hist.current.clone()
+        let path = std.bytes.of_str(watching)
+        let _ = ui.WindowHost.watch_dir(path.view_of())
+        a.check()
+    }
+    a.catch_up()
+}
+
 /// `X Y`, then the URIs of what another program dropped here.
 priv fn take_drop() -> Incoming needs { ui.WindowHost } {
     let none: Vec<u8> = []
@@ -170,6 +182,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     let _ = try std.sys.Fs.create_dir_mode(thumbs, 448)
     let called: Vec<u64> = Vec.filled(THUMB_WORKERS, 0)
     let want = ""
+    let watching = ""
     provide { ui.WindowHost } {
         let title = a.lang.say("Файлы", "Files")
         let code = ui.app.run(title, 1080.0, 700.0, move a, draw) { mut a, move msg, mut cmds =>
@@ -188,7 +201,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                     if a.jobs[i].seen.pid == 0 || !is_alive(a.jobs[i].seen.pid) { a.jobs[i].silent += 1 }
                 }
             }
+            a.clock = std.sys.Clock.wall().ns
+            let again = msg is .Refresh
             update(mut a, move msg)
+            follow(mut a, mut watching, again)
             if a.start is .Some(spec) {
                 serial += 1
                 if start_job(spec, serial) is .Some(job) { a.jobs.push(move job) } else { a.status = a.lang.say("Не удалось начать копирование", "Couldn't start copying") }
@@ -212,9 +228,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 drop_thumbs(mut a)
             }
             if !want.is_empty() { call_workers(thumbs, mut called) }
-            if (drawing || !want.is_empty() || !a.jobs.is_empty()) && !ticking {
+            if (drawing || !want.is_empty() || !a.jobs.is_empty() || a.settling) && !ticking {
                 ticking = true
-                cmds.after(std.time.Duration { ns: if want.is_empty() { 100_000_000 } else { 40_000_000 } }, .Tick)
+                cmds.after(std.time.Duration { ns: if !want.is_empty() { 40_000_000 } else if drawing || !a.jobs.is_empty() { 100_000_000 } else { 500_000_000 } }, .Tick)
             }
             if a.clip_out is .Some(list) {
                 a.shared = put_files(list)

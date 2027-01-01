@@ -22,6 +22,9 @@ pub fn has_preview(name: str) -> bool {
 /// The longest side of a picture in a list row, twice its size on screen for sharpness.
 const SMALL: u64 = 52
 
+/// A file changed this recently may still be downloading, so its preview waits.
+const SETTLE_NS: i64 = 2_000_000_000
+
 /// A list and tiles show different sizes, so each has its own picture.
 pub fn thumb_key(path: str, modified_ns: i64, grid: bool) -> str { "${if grid { "big" } else { "small" }} $modified_ns $path" }
 
@@ -37,6 +40,7 @@ pub fn md5_hex(text: str) -> str {
 /// Lists the pictures on screen that aren't made yet, one `ID-SIZE URI` a line.
 pub fn App.wanted(mut a: App) -> str {
     let out = ""
+    a.settling = false
     let (first, last) = a.on_screen()
     for r in first..last {
         let e: view fm.Entry = a.entries[a.rows[r]]
@@ -45,6 +49,8 @@ pub fn App.wanted(mut a: App) -> str {
         let key = thumb_key(path, e.modified_ns, a.grid)
         if a.thumbs.lookup(key) is .Some(t) {
             if t.state == ThumbState.Waiting { out.push("${t.id} ${file_uri(path)}\n") }
+        } else if a.clock > e.modified_ns && a.clock - e.modified_ns < SETTLE_NS {
+            a.settling = true
         } else {
             // The PNG on the disk is the same for both sizes, so its name leaves the size out.
             let id = "${md5_hex("${e.modified_ns} $path")}-${if a.grid { 256 } else { SMALL }}"

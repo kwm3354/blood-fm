@@ -636,6 +636,11 @@ pub extern service WindowHost {
     /// What another program dropped here: `X Y`, then its URI list. Announced by an F12 key press,
     /// which also comes, with nothing to read, when the window opens or changes size.
     fn drop_read(mut out: [u8]) -> u64 = "blood_ui_drop_read"
+    /// Watches one folder, without what is inside its folders, instead of the one before. Returns 0
+    /// if it can't. A change is announced by an F12 key press, at most once a second.
+    fn watch_dir(path: [u8]) -> u64 = "blood_ui_watch_dir"
+    /// Whether that folder has changed since the last call.
+    fn dir_changed() -> u64 = "blood_ui_dir_changed"
     /// Keeps a file list on the clipboard without a window until another program copies something.
     fn clipboard_hold(list: [u8]) -> u64 = "blood_ui_clipboard_hold"
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"
