@@ -34,7 +34,12 @@ pub enum Msg {
     Rename
     Name(str)
     SubmitName
+    /// Delete: to the trash, or for good when already there.
     Trash
+    Restore
+    EmptyBin
+    /// Yes, delete for good what `App.confirm` names.
+    Erase
     /// Time to look at how the running jobs are doing.
     Tick
     CancelJobs
@@ -58,6 +63,9 @@ pub struct Prompt {
     pub renaming: Option<str> = .None
     pub error: str = ""
 }
+
+/// The open question about deleting these trashed files for good.
+pub struct Confirm { pub names: Vec<str>, pub all: bool }
 
 /// A paste going on in another process, which reports into `dir`.
 pub struct Running {
@@ -96,6 +104,8 @@ pub struct App {
     pub hist: fm.History
     pub home: str = ""
     pub lang: fm.Lang = .Ru
+    /// The trash folder with the files in it.
+    pub bin: str = ""
     pub places: Vec<Place> = []
     pub entries: Vec<fm.Entry> = []
     /// Indexes into `entries`, filtered and sorted.
@@ -135,6 +145,9 @@ pub struct App {
     pub prompt: Option<Prompt> = .None
     /// Set when the prompt opens, so the window can put the caret in it.
     pub focus_prompt: bool = false
+    pub confirm: Option<Confirm> = .None
+    /// A folder of erased files waiting to be removed from the disk.
+    pub burn: str = ""
     /// Files waiting to go to the system trash.
     pub trash: Vec<str> = []
     /// A paste waiting to be started.
@@ -151,8 +164,19 @@ priv fn clamp_scroll(mut a: App) {
     if a.scroll < 0.0 { a.scroll = 0.0 }
 }
 
+/// The trash itself is open.
+pub fn App.in_bin(a: App) -> bool { !a.bin.is_empty() && a.hist.current == a.bin }
+
+/// The trash or a folder in it is open: nothing can be put or renamed there.
+priv fn App.locked(a: App) -> bool { a.in_bin() || (!a.bin.is_empty() && a.hist.current.starts_with("${a.bin}/")) }
+
+priv fn say_locked(mut a: App) { a.status = a.lang.say("В корзине так нельзя. Сначала восстановите файл", "Not in the trash. Restore the file first") }
+
 priv fn relist(mut a: App) {
-    a.rows = fm.visible(a.entries, a.filter, a.opts)
+    // Hidden files show in the trash, so that emptying it deletes nothing unseen.
+    let opts = a.opts
+    if a.in_bin() { opts.show_hidden = true }
+    a.rows = fm.visible(a.entries, a.filter, opts)
     mark_none(mut a)
     clamp_scroll(mut a)
 }
@@ -193,7 +217,8 @@ pub fn App.load(mut a: App) needs { std.sys.Fs } {
     a.status = ""
     a.entries = try { fm.read_dir(a.hist.current)? } catch {
         std.sys.IoError { kind, .. } => {
-            a.status = a.lang.say("Не удалось открыть папку: ${kind.message()}", "Can't open the folder: ${kind.message()}")
+            // The trash folder appears with the first deleted file.
+            if !(a.in_bin() && kind is .NotFound) { a.status = a.lang.say("Не удалось открыть папку: ${kind.message()}", "Can't open the folder: ${kind.message()}") }
             []
         }
     }
@@ -232,6 +257,43 @@ pub fn App.picked_paths(a: App) -> Vec<str> {
         if a.marks[row] { out.push(std.path.join(a.hist.current, a.entries[a.rows[row]].name)) }
     }
     move out
+}
+
+priv fn App.picked_names(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..a.rows.len() { if a.marks[row] { out.push(a.entries[a.rows[row]].name.clone()) } }
+    move out
+}
+
+/// Puts the chosen files back where they were deleted from.
+priv fn restore(mut a: App) needs { std.sys.Fs } {
+    if !a.in_bin() { return }
+    let names = a.picked_names()
+    if names.is_empty() { return }
+    let done: u64 = 0
+    let last = ""
+    let trouble = ""
+    for name in names {
+        let r = fm.restore(a.bin, name, a.lang)
+        if r.problem.is_empty() {
+            done += 1
+            last = r.path.clone()
+        } else { trouble = "$name: ${r.problem}" }
+    }
+    a.load()
+    a.status = if !trouble.is_empty() { a.lang.say("Восстановлено: $done из ${names.len()}. Не получилось с $trouble", "Restored: $done of ${names.len()}. Failed with $trouble") }
+        else if done == 1 { a.lang.say("Восстановлено: $last", "Restored: $last") }
+        else { a.lang.say("Восстановлено: $done", "Restored: $done") }
+}
+
+priv fn erase(mut a: App) needs { std.sys.Fs } {
+    let .Some(c) = std.mem.replace(mut a.confirm, .None) else { return }
+    if !a.in_bin() { return }
+    let r = fm.expunge(a.bin, c.names)
+    a.burn = r.dir.clone()
+    a.load()
+    a.status = if r.left == 0 { a.lang.say("Удалено навсегда: ${r.gone}", "Deleted for good: ${r.gone}") }
+        else { a.lang.say("Удалено навсегда: ${r.gone}. Не удалось удалить: ${r.left}", "Deleted for good: ${r.gone}. Couldn't delete: ${r.left}") }
 }
 
 /// The chosen file, when exactly one is.
@@ -345,7 +407,7 @@ priv fn App.onto(a: App, x: f32, y: f32) -> Onto {
     if a.place_at(x, y) is .Some(i) { return .Place(i) }
     if a.row_at(x, y) is .Some(row) {
         // A folder can't be dropped on itself.
-        if a.entries[a.rows[row]].kind == std.sys.FileKind.Dir && !(a.carry_ours() && a.marks[row]) { return .Row(row) }
+        if !a.locked() && a.entries[a.rows[row]].kind == std.sys.FileKind.Dir && !(a.carry_ours() && a.marks[row]) { return .Row(row) }
     }
     .Nothing
 }
@@ -375,6 +437,10 @@ priv fn release(mut a: App, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
     let .Some(into) = a.folder_of(onto) else { return }
     let paths = a.picked_paths()
     if paths.is_empty() { return }
+    if into == a.bin {
+        if !a.locked() { a.trash = move paths }
+        return
+    }
     // Like other file managers: a move on one disk, a copy to another.
     let moving = !copy && fm.same_disk(paths[0], into)
     a.start = .Some(fm.JobSpec { paths: move paths, into: move into, moving })
@@ -496,6 +562,11 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
     a.menu = .None
     match move msg {
         .Up => {
+            if a.in_bin() {
+                a.hist.go(a.home.clone())
+                arrive(mut a)
+                return
+            }
             let .Some(up) = std.path.parent_view(a.hist.current) else { return }
             let to = up.to_owned()
             a.hist.go(move to)
@@ -568,7 +639,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .Copy => take(mut a, false)
         .Cut => take(mut a, true)
-        .Paste => paste(mut a)
+        .Paste => if a.locked() { say_locked(mut a) } else { paste(mut a) }
         .Menu { x, y, row } => {
             // A right click on a chosen file is about all of them.
             if row is .Some(r) {
@@ -579,12 +650,17 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.press = .None
             a.menu = .Some(Menu { x, y, on_file: row is .Some(_), many: a.picked > 1 })
         }
-        .Dismiss => a.prompt = .None
+        .Dismiss => {
+            a.prompt = .None
+            a.confirm = .None
+        }
         .NewFolder => {
+            if a.locked() { say_locked(mut a); return }
             a.prompt = .Some(Prompt { text: a.lang.say("Новая папка", "New folder") })
             a.focus_prompt = true
         }
         .Rename => {
+            if a.locked() { say_locked(mut a); return }
             let .Some(path) = a.selected_path() else { return }
             a.prompt = .Some(Prompt { text: std.path.file_name(path) ?? "", renaming: .Some(path.clone()) })
             a.focus_prompt = true
@@ -594,7 +670,19 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() })
         }
         .SubmitName => submit(mut a)
-        .Trash => a.trash = a.picked_paths()
+        .Trash => {
+            if !a.locked() { a.trash = a.picked_paths(); return }
+            if !a.in_bin() { say_locked(mut a); return }
+            if a.picked > 0 { a.confirm = .Some(Confirm { names: a.picked_names(), all: false }) }
+        }
+        .Restore => restore(mut a)
+        .EmptyBin => {
+            if !a.in_bin() || a.entries.is_empty() { return }
+            let names: Vec<str> = []
+            for e in a.entries { names.push(e.name.clone()) }
+            a.confirm = .Some(Confirm { names: move names, all: true })
+        }
+        .Erase => erase(mut a)
         .Tick => ()
         .Press { x, y, row, extend, toggle, view } => {
             a.area = view
@@ -611,6 +699,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             let .Some(got) = std.mem.replace(mut a.incoming, .None) else { return }
             if got.paths.is_empty() { return }
             let into = a.folder_of(a.onto(got.x, got.y)) ?? a.hist.current.clone()
+            if into == a.bin || (a.locked() && into == a.hist.current) { say_locked(mut a); return }
             a.start = .Some(fm.JobSpec { paths: got.paths.clone(), into: move into, moving: false })
         }
         .SetGrid { on, view } => {

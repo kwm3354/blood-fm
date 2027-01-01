@@ -23,6 +23,8 @@ priv fn ink() -> Ink {
     }
 }
 
+priv fn danger() -> ui.Color { ui.Color.from_rgb(0xff7b72, 1.0) }
+
 @derive(Copy, Eq)
 pub enum FileType { Picture, Video, Audio, Archive, Document, Code, Plain }
 
@@ -142,7 +144,7 @@ priv fn toolbar(a: App, mut v: ui.View<Msg>) {
         v.button_box("back", "‹", .Fixed(32.0), .Fixed(32.0), btn, .Back)
         v.button_box("forward", "›", .Fixed(32.0), .Fixed(32.0), btn, .Forward)
         v.button_box("up", "↑", .Fixed(32.0), .Fixed(32.0), btn, .Up)
-        let path = crumbs(a.hist.current, a.home, 4, a.lang)
+        let path = crumbs(a.hist.current, a.home, a.bin, 4, a.lang)
         v.row("path", ui.Box { align: .Center, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             for i in 0..path.len() {
                 v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
@@ -152,7 +154,12 @@ priv fn toolbar(a: App, mut v: ui.View<Msg>) {
             }
         }
         view_switch(a.grid, a.lang, lit, mut v)
-        v.button_box("new", "+", .Fixed(32.0), .Fixed(32.0), btn, .NewFolder)
+        if a.in_bin() {
+            let red = v.style(ui.Style { radius: 7.0, bg: .Some(k.bg), hover_bg: .Some(lit), pad: ui.Insets.xy(9.0, 7.0), ..text_style(13.0, 0, if a.entries.is_empty() { k.muted } else { danger() }) })
+            v.button_box("empty", a.lang.say("Очистить", "Empty"), .Hug, .Hug, red, .EmptyBin)
+        } else {
+            v.button_box("new", "+", .Fixed(32.0), .Fixed(32.0), btn, .NewFolder)
+        }
         v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
         v.field("filter", a.lang.say("Найти в папке", "Find in folder"), a.filter, ui.FieldSpec { w: .Fixed(210.0), style: field }) { move s => .Filter(move s) }
     }
@@ -193,8 +200,8 @@ pub fn human_date(ns: i64, zone: i64, lang: fm.Lang) -> str {
     "${std.time.format_civil(d, "%e").trim()} ${months[m - 1]} ${std.time.format_civil(d, "%Y, %H:%M")}"
 }
 
-/// A mouse wheel notch arrives as 24 points; make it three rows. Touchpads stay exact.
-priv fn wheel_step(dy: f32, precise: bool) -> f32 { if precise { dy } else { dy * ROW_H * 3.0 / 24.0 } }
+/// A mouse wheel notch arrives as 120 points; make it three rows. Touchpads stay exact.
+priv fn wheel_step(dy: f32, precise: bool) -> f32 { if precise { dy } else { dy * ROW_H * 3.0 / 120.0 } }
 
 /// The mouse over a row, a tile, or (`row` is none) empty space. Call it right after that node.
 priv fn mouse(row: Option<u64>, held: bool, area: Area, mut v: ui.View<Msg>) {
@@ -399,7 +406,8 @@ priv fn menu_item(key: str, label: str, hint: str, on: bool, move msg: Msg, mut 
 
 /// The right-click menu, kept inside the window.
 priv fn context_menu(a: App, m: Menu, mut v: ui.View<Msg>) {
-    let items: f32 = if m.many { 3.0 } else if m.on_file { 5.0 } else { 4.0 }
+    let bin = a.in_bin()
+    let items: f32 = if bin { if m.many { 3.0 } else if m.on_file { 4.0 } else { 2.0 } } else if m.many { 3.0 } else if m.on_file { 5.0 } else { 4.0 }
     let h = items * ITEM_H + 12.0
     let vp = v.vp()
     let x = std.num.max(0.0, std.num.min(m.x, vp.w - MENU_W - 6.0))
@@ -413,7 +421,15 @@ priv fn context_menu(a: App, m: Menu, mut v: ui.View<Msg>) {
         // Declared inside: an overlay mutes the shortcuts of everything under it.
         v.key(.Escape, ui.Mods {}, .Dismiss)
         v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), style: panel }) { mut v =>
-            if m.on_file {
+            if bin && m.on_file {
+                if !m.many { menu_item("open", a.lang.say("Открыть", "Open"), "Enter", true, .OpenSelected, mut v) }
+                menu_item("restore", a.lang.say("Восстановить", "Restore"), "", true, .Restore, mut v)
+                menu_item("copy", a.lang.say("Копировать", "Copy"), "Ctrl+C", true, .Copy, mut v)
+                menu_item("erase", a.lang.say("Удалить навсегда", "Delete for good"), "Delete", true, .Trash, mut v)
+            } else if bin {
+                menu_item("empty", a.lang.say("Очистить корзину", "Empty the trash"), "", !a.entries.is_empty(), .EmptyBin, mut v)
+                menu_item("refresh", a.lang.say("Обновить", "Refresh"), "F5", true, .Refresh, mut v)
+            } else if m.on_file {
                 if !m.many { menu_item("open", a.lang.say("Открыть", "Open"), "Enter", true, .OpenSelected, mut v) }
                 menu_item("copy", a.lang.say("Копировать", "Copy"), "Ctrl+C", true, .Copy, mut v)
                 menu_item("cut", a.lang.say("Вырезать", "Cut"), "Ctrl+X", true, .Cut, mut v)
@@ -469,6 +485,37 @@ priv fn name_prompt(p: Prompt, lang: fm.Lang, mut v: ui.View<Msg>) {
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                 prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
                 prompt_button("ok", if renaming { lang.say("Готово", "Done") } else { lang.say("Создать", "Create") }, main, main_text, .SubmitName, mut v)
+            }
+        }
+    }
+}
+
+/// Asks before deleting for good. Enter does nothing here, so a slip of the finger deletes nothing.
+priv fn erase_prompt(c: Confirm, lang: fm.Lang, mut v: ui.View<Msg>) {
+    let k = ink()
+    let panel = ui.Color.from_rgb(0x26292f, 1.0)
+    let red = ui.Color.from_rgb(0xd9463e, 1.0)
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(panel), border_w: 1.0, border: .Some(ui.Color.from_rgb(0x3a3e46, 1.0)) })
+    let title = v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text))
+    let dim = v.style(text_style(13.0, 0, k.muted))
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(panel), hover_bg: .Some(ui.Color.over_srgb(panel, k.text, 0.08)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(red), hover_bg: .Some(ui.Color.over_srgb(red, k.text, 0.12)) })
+    let plain_text = v.style(text_style(13.0, 0, k.text))
+    let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0)))
+    let (top, rest) = two_lines(c.names[0], 40)
+    v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.col("card", ui.Box { w: .Fixed(400.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if c.all { lang.say("Очистить корзину?", "Empty the trash?") } else { lang.say("Удалить навсегда?", "Delete for good?") }, title)
+            if c.names.len() == 1 {
+                v.text("name", top, dim)
+                if !rest.is_empty() { v.text("rest", rest, dim) }
+            } else { v.text("count", lang.say("Объектов: ${c.names.len()}", "Items: ${c.names.len()}"), dim) }
+            v.text("note", lang.say("Восстановить их будет нельзя.", "This can't be undone."), dim)
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                prompt_button("cancel", lang.say("Отмена", "Cancel"), plain, plain_text, .Dismiss, mut v)
+                prompt_button("ok", lang.say("Удалить", "Delete"), main, main_text, .Erase, mut v)
             }
         }
     }
@@ -549,6 +596,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         pointer_layer(a, mut v)
         // The prompt keeps the keyboard to itself, so Ctrl+C there copies text.
         if a.prompt is .Some(p) { name_prompt(p, a.lang, mut v) }
+        else if a.confirm is .Some(c) { erase_prompt(c, a.lang, mut v) }
         else if a.menu is .Some(m) { context_menu(a, m, mut v) }
         else { shortcuts(a, mut v) }
     }

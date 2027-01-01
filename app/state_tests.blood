@@ -210,7 +210,7 @@ test "an English system gets English texts" {
     assert human_size(1536, .En) == "1.5 KB"
     assert human_date(0, 0, .En) == "1 Jan 1970, 00:00"
     assert name_problem("", .En) == "Enter a name"
-    assert crumbs("/home/me", "/home/me", 9, .En)[0].name == "Home"
+    assert crumbs("/home/me", "/home/me", "", 9, .En)[0].name == "Home"
     provide { std.sys.MemFs } {
         let a = App.new("/")
         a.lang = .En

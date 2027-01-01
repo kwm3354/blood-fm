@@ -50,6 +50,15 @@ priv fn trash(paths: Vec<str>) -> bool needs { std.sys.Process } {
     ok
 }
 
+/// Deletes what `fm.expunge` set aside, detached: a big folder takes a while.
+priv fn burn(dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("setsid")
+    cmd.args = ["-f", "rm", "-rf", "--", dir.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
 /// Starts this program again as `--job DIR`, detached: closing the window doesn't stop a copy.
 priv fn start_job(spec: fm.JobSpec, serial: u64) -> Option<Running> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
@@ -147,7 +156,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     let a = App.new(std.sys.Fs.resolve(start) ?? start.clone())
     a.lang = language()
     a.home = std.sys.Env.var("HOME") ?? "/"
-    a.places = load_places(a.home, a.lang)
+    a.bin = std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(a.home, ".local/share"), "Trash/files")
+    a.places = load_places(a.home, a.bin, a.lang)
     a.area = area_of(ui.Size { w: 1080.0, h: 700.0 })
     let settings = std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(a.home, ".config"), "blood-fm")
     a.grid = (std.sys.Fs.read_text(std.path.join(settings, "view")) ?? "").trim() == "tiles"
@@ -219,6 +229,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 a.trash = []
                 a.load()
                 a.status = if ok { a.lang.say("Перемещено в корзину", "Moved to trash") } else { a.lang.say("Не удалось переместить в корзину", "Couldn't move to trash") }
+            }
+            if !a.burn.is_empty() {
+                burn(a.burn)
+                a.burn = ""
             }
             if a.launch is .Some(path) {
                 if !launch(path) { a.status = a.lang.say("Не удалось открыть: $path", "Couldn't open: $path") }

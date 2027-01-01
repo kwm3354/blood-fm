@@ -1,0 +1,67 @@
+/// The desktop's trash: a folder `files` with what was thrown away, and beside it `info` with a
+/// note about each one (the freedesktop.org trash specification).
+namespace fm
+
+priv fn beside(bin: str, name: str) -> str {
+    let .Some(up) = std.path.parent_view(bin) else { return std.path.join("/", name) }
+    std.path.join(up.to_owned(), name)
+}
+
+pub fn trash_note(bin: str, name: str) -> str { std.path.join(beside(bin, "info"), "${name}.trashinfo") }
+
+/// Where a note says its file came from. Only the home trash is read, so the path must be absolute.
+pub fn trash_origin(note: str) -> Option<str> {
+    for raw in note.lines() {
+        let line = raw.trim()
+        if !line.starts_with("Path=") { continue }
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, line[5..line.len()])
+        if path.starts_with("/") { return .Some(move path) }
+        return .None
+    }
+    .None
+}
+
+/// `path` is where the file went back to. A failure leaves it in the trash and explains why.
+pub struct Restored { pub path: str, pub problem: str }
+
+/// Puts one file back where it was, never replacing what is there now.
+pub fn restore(bin: str, name: str, lang: Lang) -> Restored needs { std.sys.Fs } {
+    let note = trash_note(bin, name)
+    let .Some(to) = trash_origin(std.sys.Fs.read_text(note) ?? "") else {
+        return Restored { path: "", problem: lang.say("неизвестно, где лежал файл", "its old folder is unknown") }
+    }
+    let problem = try {
+        if std.sys.Fs.exists(to)? { lang.say("на старом месте уже есть файл с таким именем", "its old place has a file with this name") } else {
+            if std.path.parent_view(to) is .Some(up) { std.sys.Fs.make_dir_all(up.to_owned())? }
+            std.sys.Fs.rename(std.path.join(bin, name), to)?
+            let _ = try std.sys.Fs.remove(note)
+            ""
+        }
+    } catch { std.sys.IoError { kind, .. } => explain(kind, lang) }
+    Restored { path: move to, problem: move problem }
+}
+
+/// What `expunge` took out of the trash into `dir`, and how many files wouldn't go.
+pub struct Expunged { pub dir: str, pub gone: u64, pub left: u64 }
+
+/// Takes files out of the trash at once. Deleting `dir` may take long, so that is left to the caller.
+pub fn expunge(bin: str, names: Vec<str>) -> Expunged needs { std.sys.Fs } {
+    let out = Expunged { dir: "", gone: 0, left: names.len() }
+    try {
+        let all = beside(bin, "expunged")
+        std.sys.Fs.make_dir_all(all)?
+        let dir = free_path(all, "blood-fm")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        out.dir = move dir
+    } catch { std.sys.IoError { .. } => return move out }
+    for name in names {
+        let moved = try std.sys.Fs.rename(std.path.join(bin, name), std.path.join(out.dir, name))
+        if moved is .Ok(_) {
+            let _ = try std.sys.Fs.remove(trash_note(bin, name))
+            out.gone += 1
+            out.left -= 1
+        }
+    }
+    move out
+}

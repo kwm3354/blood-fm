@@ -78,6 +78,7 @@ pub fn explain(kind: std.sys.IoKind, lang: Lang) -> str {
     match kind {
         .NotFound => lang.say("файл не найден", "file not found")
         .Denied => lang.say("нет прав", "permission denied")
+        .NotPermitted => lang.say("нет прав", "permission denied")
         .Exists => lang.say("имя уже занято", "the name is taken")
         .Other { code } if code == 28 => lang.say("на диске нет места", "no space left on the disk")
         .Other { code } if code == 30 => lang.say("диск только для чтения", "the disk is read-only")

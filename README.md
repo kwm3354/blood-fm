@@ -37,7 +37,7 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 - List and tiles, with previews of photos, videos and PDFs.
 - Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
 - Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
-- New folder, rename, trash, right-click menu.
+- New folder, rename, trash with restore and empty, right-click menu.
 - Search in the current folder, and sorting that puts `file 2` before `file 10`.
 - English and Russian interface, chosen by the system language.
 
@@ -46,16 +46,16 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 | `Ctrl+1` / `Ctrl+2` | list / tiles |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
 | `Ctrl+A`, `Esc` | select all, select nothing |
-| `F2`, `Delete` | rename, move to trash |
+| `F2`, `Delete` | rename, move to trash (inside the trash: delete for good, after a question) |
 | `Ctrl+Shift+N` | new folder |
 | `Ctrl+H`, `F5` | hidden files, refresh |
 | `Alt+←` / `Alt+→` / `Alt+↑` | back / forward / up |
 
 ## Build
 
-Tested only on Ubuntu 24.04 with X11 and Blood 0.0.20. The language changes quickly, so another version may not build this.
+Tested only on Ubuntu 24.04 with X11 and Blood 0.0.30. The language changes quickly, so another version may not build this.
 
-1. Install [Blood](https://github.com/anomalyco/blood#readme) 0.0.20.
+1. Install [Blood](https://github.com/anomalyco/blood#readme) 0.0.30.
 2. Install the packages:
    ```sh
    sudo apt install clang-19 lld-19 libwayland-dev libxcb1-dev libxkbcommon-dev \
@@ -68,7 +68,7 @@ Tested only on Ubuntu 24.04 with X11 and Blood 0.0.20. The language changes quic
    ./install.sh
    ```
 
-On a CPU without AVX2, put `BLOOD_CPU=generic` before the `blood` commands.
+On a CPU without AVX2, put `BLOOD_CPU=generic` before the `blood` commands. The official 0.0.30 compiler for Linux does not start on such a CPU ([issue](https://github.com/anomalyco/blood/issues/4092)), so you have to build the compiler itself with that setting too.
 
 Previews need `gdk-pixbuf-thumbnailer`, `ffmpeg` (video) and `evince-thumbnailer` (PDF). Without them you get icons.
 
@@ -85,7 +85,7 @@ Tests: `blood test fm app`.
 
 - `fm/`: the core without a UI: reading folders, sorting, copying.
 - `app/`: the window.
-- `pkg/`: the `ui`, `image` and `abi` libraries from the Blood repository. I added a file clipboard, drag and drop and the right mouse button to `ui`; those places are marked `fm:`.
+- `pkg/`: libraries from the Blood repository: `ui`, `image`, `abi`, `color`, `gpu` and `motion`. I added a file clipboard and drag and drop to `ui`; those places are marked `fm:`.
 
 ## License
 

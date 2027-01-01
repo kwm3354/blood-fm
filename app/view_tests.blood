@@ -14,13 +14,13 @@ test "the wheel over a file scrolls the list, down and back up" {
         let w = ui.Scene.open<Msg>(256, 1080.0, 700.0)
         let sh = ui.FakeShell {}
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: 24.0 }, draw) { mut a, move msg, move cmds =>
+        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: 120.0 }, draw) { mut a, move msg, move cmds =>
             update(mut a, move msg)
             move cmds
         }
         assert a.scroll == ROW_H * 3.0
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: -24.0 }, draw) { mut a, move msg, move cmds =>
+        w.input_with(mut a, .Wheel { x: 600.0, y: 300.0, dy: -120.0 }, draw) { mut a, move msg, move cmds =>
             update(mut a, move msg)
             move cmds
         }

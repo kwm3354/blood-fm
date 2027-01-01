@@ -1,0 +1,123 @@
+namespace fm.app
+
+priv fn trashed() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["/home/docs", "/t/files/old", "/t/info"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text("/home/keep.txt", "k")?
+    std.sys.write_text("/t/files/a.txt", "one")?
+    std.sys.write_text("/t/files/.env", "two")?
+    std.sys.write_text("/t/files/old/in.txt", "three")?
+    std.sys.write_text("/t/info/a.txt.trashinfo", "[Trash Info]\nPath=/home/gone/%D0%B0%20b.txt\nDeletionDate=2026-12-24T12:00:00\n")?
+    std.sys.write_text("/t/info/.env.trashinfo", "[Trash Info]\nPath=/home/keep.txt\n")?
+    let a = App.new("/home")
+    a.home = "/home"
+    a.bin = "/t/files"
+    a.places = [Place { name: "Корзина", path: "/t/files" }]
+    a.load()
+    move a
+}
+
+priv fn pick(mut a: App, name: str) needs { std.sys.Fs } {
+    for r in 0..a.rows.len() { if a.entries[a.rows[r]].name == name { update(mut a, .Select(r)) } }
+}
+
+test "the trash shows hidden files, and restoring makes the old folder again" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        update(mut a, .Go("/t/files"))
+        assert a.rows.len() == 3
+        pick(mut a, "a.txt")
+        update(mut a, .Restore)
+        assert std.sys.Fs.read_text("/home/gone/а b.txt")? == "one"
+        assert !std.sys.Fs.exists("/t/info/a.txt.trashinfo")? && a.rows.len() == 2
+    }
+}
+
+test "restoring never replaces a file, and says why it can't" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        update(mut a, .Go("/t/files"))
+        update(mut a, .SelectAll)
+        update(mut a, .Restore)
+        assert std.sys.Fs.read_text("/home/keep.txt")? == "k"
+        assert std.sys.Fs.read_text("/t/files/.env")? == "two"
+        // `old` has no note about where it was.
+        assert std.sys.Fs.exists("/t/files/old/in.txt")?
+        assert a.status.contains("1 из 3")
+    }
+}
+
+test "Delete in the trash asks first, and takes only the chosen file" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        update(mut a, .Go("/t/files"))
+        pick(mut a, "a.txt")
+        update(mut a, .Trash)
+        assert a.trash.is_empty() && a.confirm is .Some(_)
+        update(mut a, .Dismiss)
+        update(mut a, .Erase)
+        assert a.burn.is_empty() && std.sys.Fs.exists("/t/files/a.txt")?
+        update(mut a, .Trash)
+        update(mut a, .Erase)
+        assert a.burn == "/t/expunged/blood-fm"
+        assert !std.sys.Fs.exists("/t/files/a.txt")? && !std.sys.Fs.exists("/t/info/a.txt.trashinfo")?
+        assert std.sys.Fs.exists("/t/files/.env")? && std.sys.Fs.exists("/t/files/old/in.txt")?
+    }
+}
+
+test "emptying takes everything in the trash and nothing else" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        update(mut a, .EmptyBin)
+        assert a.confirm is .None
+        update(mut a, .Go("/t/files"))
+        // A search narrows what is shown, not what emptying means.
+        update(mut a, .Filter("a.txt"))
+        update(mut a, .EmptyBin)
+        assert a.confirm is .Some(c) && c.names.len() == 3 && c.all
+        update(mut a, .Erase)
+        assert a.entries.is_empty() && std.sys.Fs.exists("/home/keep.txt")?
+    }
+}
+
+test "nothing can be made, renamed or pasted in the trash" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        pick(mut a, "keep.txt")
+        update(mut a, .Copy)
+        for at in ["/t/files", "/t/files/old"] {
+            update(mut a, .Go(at.clone()))
+            update(mut a, .Select(0))
+            update(mut a, .Paste)
+            update(mut a, .NewFolder)
+            update(mut a, .Rename)
+            assert a.start is .None && a.prompt is .None && !a.status.is_empty()
+        }
+        update(mut a, .Trash)
+        assert a.trash.is_empty() && a.confirm is .None
+        update(mut a, .Go("/t/files"))
+        update(mut a, .Up)
+        assert a.hist.current == "/home"
+    }
+}
+
+test "files dragged onto the trash are thrown away, not just moved there" {
+    provide { std.sys.MemFs } {
+        let a = trashed()?
+        pick(mut a, "keep.txt")
+        let row = a.selected ?? 99
+        let y = BAR_H + HEAD_H + ROW_H * (row.to_f32() + 0.5)
+        update(mut a, .Press { x: 260.0, y, row: .Some(row), extend: false, toggle: false, view: a.area })
+        update(mut a, .Drag { x: 100.0, y: 52.0 })
+        update(mut a, .Release { x: 100.0, y: 52.0, copy: false })
+        assert a.start is .None && a.trash.len() == 1 && a.trash[0] == "/home/keep.txt"
+    }
+}
+
+test "an empty trash that doesn't exist yet is not an error" {
+    provide { std.sys.MemFs } {
+        let a = App.new("/none/files")
+        a.bin = "/none/files"
+        a.load()
+        assert a.status.is_empty() && a.rows.is_empty()
+    }
+}

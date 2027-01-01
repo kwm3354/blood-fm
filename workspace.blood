@@ -1,1 +1,1 @@
-Workspace { members: ["fm", "app", "pkg/abi", "pkg/image", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"] }
+Workspace { members: ["fm", "app", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/image", "pkg/motion", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"] }
