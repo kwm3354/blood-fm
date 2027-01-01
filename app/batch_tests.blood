@@ -1,0 +1,113 @@
+/// Choosing where files go, renaming many, and the trash of other disks.
+namespace fm.app
+
+priv fn pile() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w/one/deep")?
+    std.sys.Fs.make_dir_all("/w/two")?
+    for n in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text("/w/$n", n)? }
+    let a = App.new("/w")
+    a.home = "/w"
+    a.bin = "/t/files"
+    a.load()
+    move a
+}
+
+priv fn take_rows(mut a: App, names: Vec<str>) needs { std.sys.Fs } {
+    update(mut a, .SelectNone)
+    for n in names { if a.row_named(n) is .Some(r) { update(mut a, .Toggle(r)) } }
+}
+
+test "files go to the folder chosen in the window" {
+    provide { std.sys.MemFs } {
+        let a = pile()?
+        take_rows(mut a, ["a.txt", "two"])
+        update(mut a, .MoveTo)
+        let .Some(p) = a.picker else { assert false; return }
+        // A folder isn't offered as a place for itself, and they already are here.
+        assert p.dir == "/w" && p.folders == ["one"] && !p.obstacle(.En).is_empty()
+        update(mut a, .PickDone)
+        assert a.start is .None && a.picker is .Some(_)
+        update(mut a, .PickGo("/w/one"))
+        update(mut a, .PickStep(1))
+        update(mut a, .PickUp)
+        assert a.picker is .Some(q) && q.dir == "/w" && q.at == .Some(0)
+        update(mut a, .PickGo("/w/one"))
+        update(mut a, .PickDone)
+        let .Some(s) = a.start else { assert false; return }
+        assert s.moving && s.into == "/w/one" && s.paths.len() == 2 && a.picker is .None
+        // The next time it opens where the last files went.
+        update(mut a, .CopyTo)
+        assert a.picker is .Some(q) && q.dir == "/w/one" && !q.moving
+        update(mut a, .PickGo("/w/two"))
+        assert a.picker is .Some(q) && !q.obstacle(.En).is_empty()
+        update(mut a, .Dismiss)
+        assert a.picker is .None && a.picked == 2
+    }
+}
+
+test "F2 on several files renames them together" {
+    provide { std.sys.MemFs } {
+        let a = pile()?
+        take_rows(mut a, ["a.txt", "b.txt"])
+        update(mut a, .Rename)
+        assert a.batch is .Some(_) && a.prompt is .None
+        update(mut a, .BatchRule(.Pattern))
+        a.edit.set("same")
+        update(mut a, .SubmitBatch)
+        assert a.batch is .Some(_) && std.sys.Fs.exists("/w/a.txt")?
+        a.edit.set("Отчёт ##")
+        update(mut a, .SubmitBatch)
+        assert a.batch is .None && a.picked == 2 && a.done.can_undo()
+        assert std.sys.Fs.read_text("/w/Отчёт 01.txt")? == "a.txt" && std.sys.Fs.read_text("/w/Отчёт 02.txt")? == "b.txt"
+        // A name that someone else has stops all of them.
+        update(mut a, .Rename)
+        a.edit.set("Отчёт 01")
+        a.edit_more.set("c")
+        update(mut a, .SubmitBatch)
+        assert a.batch is .Some(b) && !b.problem.is_empty() && std.sys.Fs.exists("/w/Отчёт 01.txt")?
+    }
+}
+
+test "chosen files are put into a new folder" {
+    provide { std.sys.MemFs } {
+        let a = pile()?
+        take_rows(mut a, ["a.txt", "b.txt"])
+        update(mut a, .Gather)
+        update(mut a, .Name("one"))
+        update(mut a, .SubmitName)
+        assert a.prompt is .Some(p) && p.gather && !p.error.is_empty() && std.sys.Fs.exists("/w/a.txt")?
+        update(mut a, .Name("Вместе"))
+        update(mut a, .SubmitName)
+        assert a.prompt is .None && a.selected_path() == .Some("/w/Вместе")
+        assert std.sys.Fs.exists("/w/Вместе/a.txt")? && std.sys.Fs.exists("/w/Вместе/b.txt")? && std.sys.Fs.exists("/w/c.txt")?
+    }
+}
+
+test "a disk's own trash is a trash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/usb/.Trash-7/files/dir")?
+        std.sys.Fs.make_dir_all("/m/usb/.Trash-7/info")?
+        std.sys.write_text("/m/usb/.Trash-7/files/f", "1")?
+        std.sys.write_text("/m/usb/.Trash-7/info/f.trashinfo", "Path=docs/f\n")?
+        let disks: Vec<Place> = [Place { name: "USB", path: "/m/usb", kind: .Stick }, Place { name: "sys", path: "/", kind: .Disk }]
+        assert disk_bin_places(disks, "8", "/", .En).is_empty()
+        let bins = disk_bin_places(disks, "7", "/", .En)
+        assert bins.len() == 1 && bins[0].path == "/m/usb/.Trash-7/files"
+        let a = App.new("/m/usb/.Trash-7/files")
+        a.bin = "/t/files"
+        a.load()
+        assert a.in_bin() && a.locked()
+        take_rows(mut a, ["f"])
+        update(mut a, .Restore)
+        assert std.sys.Fs.read_text("/m/usb/docs/f")? == "1" && a.bins_stale && a.entries.len() == 1
+        update(mut a, .EmptyBin)
+        update(mut a, .Erase)
+        assert a.entries.is_empty() && a.burn.starts_with("/m/usb/.Trash-7/expunged/")
+        // Inside a folder in the trash nothing can be changed either.
+        assert App.new("/m/usb/.Trash-7/files/dir").locked() && !App.new("/m/usb/docs").locked()
+    }
+}
+
+test "what may run may be run by those who can read it" {
+    assert run_bits(420) == 73 && run_bits(384) == 64 && run_bits(416) == 72
+}

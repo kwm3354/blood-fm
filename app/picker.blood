@@ -1,0 +1,163 @@
+/// "Move to…" and "Copy to…": a window to choose the folder in.
+namespace fm.app
+
+const PICK_SHOWN: u64 = 11
+
+pub struct Picker {
+    pub paths: Vec<str>
+    pub moving: bool
+    /// The folder that is open in the window, which is also where the files would go.
+    pub dir: str
+    pub folders: Vec<str> = []
+    /// The line the keyboard is on.
+    pub at: Option<u64> = .None
+    pub top: u64 = 0
+    pub problem: str = ""
+}
+
+/// Opens `dir` in the picker. The folders being moved aren't offered: they can't go into themselves.
+priv fn pick_dir(a: App, mut p: Picker, dir: str) needs { std.sys.Fs } {
+    p.dir = dir.clone()
+    p.folders = []
+    p.at = .None
+    p.top = 0
+    p.problem = ""
+    let entries = try { fm.read_dir(dir)? } catch {
+        std.sys.IoError { kind, .. } => { p.problem = fm.explain(kind, a.lang); [] }
+    }
+    for r in fm.visible(entries, "", fm.ViewOptions { show_hidden: a.opts.show_hidden }) {
+        let path = std.path.join(dir, entries[r].name)
+        let is_dir = entries[r].kind == std.sys.FileKind.Dir
+        if entries[r].kind == std.sys.FileKind.Symlink { is_dir = (try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }) == std.sys.FileKind.Dir }
+        if is_dir && !p.paths.contains(path) { p.folders.push(entries[r].name.clone()) }
+    }
+}
+
+priv fn open_picker(mut a: App, moving: bool) needs { std.sys.Fs } {
+    if a.locked() && moving { say_locked(mut a); return }
+    let paths = a.picked_paths()
+    if paths.is_empty() { return }
+    let p = Picker { paths: move paths, moving, dir: "" }
+    // Sorting a pile of files into one place is the usual case.
+    let start = if !a.last_target.is_empty() && (std.sys.Fs.exists(a.last_target) ?? false) { a.last_target.clone() } else if a.locked() { a.home.clone() } else { a.hist.current.clone() }
+    pick_dir(a, mut p, start)
+    a.picker = .Some(move p)
+}
+
+priv fn pick_go(mut a: App, dir: str) needs { std.sys.Fs } {
+    let .Some(p) = std.mem.replace(mut a.picker, .None) else { return }
+    let was = p.dir.clone()
+    pick_dir(a, mut p, dir)
+    // Going up leaves the keyboard on the folder it came from.
+    for i in 0..p.folders.len() { if std.path.join(dir, p.folders[i]) == was { p.at = .Some(i); p.top = if i + 1 > PICK_SHOWN { i + 1 - PICK_SHOWN } else { 0 } } }
+    a.picker = .Some(move p)
+}
+
+priv fn pick_step(mut a: App, by: i64, scroll: bool) {
+    let .Some(p) = std.mem.replace(mut a.picker, .None) else { return }
+    let n = p.folders.len()
+    if n > 0 && scroll {
+        p.top = std.num.clamp(p.top.to_i64() + by, 0, std.num.max(n.to_i64() - PICK_SHOWN.to_i64(), 0)).to_u64()
+    } else if n > 0 {
+        let at = (if p.at is .Some(i) { std.num.clamp(i.to_i64() + by, 0, n.to_i64() - 1) } else { 0 }).to_u64()
+        p.at = .Some(at)
+        if at < p.top { p.top = at }
+        if at >= p.top + PICK_SHOWN { p.top = at + 1 - PICK_SHOWN }
+    }
+    a.picker = .Some(move p)
+}
+
+/// Why the files can't go into the open folder, or empty text.
+pub fn Picker.obstacle(p: Picker, lang: fm.Lang) -> str {
+    if !p.problem.is_empty() { return p.problem.clone() }
+    let here = true
+    for x in p.paths {
+        if p.dir == x || p.dir.starts_with("$x/") { return lang.say("Папку нельзя положить в саму себя", "A folder can't go into itself") }
+        here = here && (std.path.parent(x) ?? "/") == p.dir
+    }
+    if here && p.moving { lang.say("Файлы уже здесь", "The files are already here") } else { "" }
+}
+
+priv fn pick_done(mut a: App) needs { std.sys.Fs } {
+    let .Some(p) = a.picker else { return }
+    if !p.obstacle(a.lang).is_empty() { return }
+    let spec = fm.JobSpec { paths: p.paths.clone(), into: p.dir.clone(), moving: p.moving }
+    a.last_target = p.dir.clone()
+    a.picker = .None
+    a.focus = .Files
+    begin(mut a, move spec)
+}
+
+priv fn picker_card(a: App, p: Picker, k: Ink, mut v: ui.View<Msg>) {
+    let l = a.lang
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line) })
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
+    let text = v.style(text_style(13.5, 0, k.text))
+    let dim = v.style(text_style(12.5, 0, k.muted))
+    let why = p.obstacle(l)
+    let dead = !why.is_empty()
+    let what = if p.paths.len() == 1 { l.say("«${shorten(short_name(p.paths[0]), 34)}»", "“${shorten(short_name(p.paths[0]), 34)}”") } else { l.say("файлы: ${p.paths.len()}", "${p.paths.len()} items") }
+    v.col("picker", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .PickDone)
+        v.key(.Up, ui.Mods {}, .PickStep(-1))
+        v.key(.Down, ui.Mods {}, .PickStep(1))
+        v.key(.Left, ui.Mods {}, .PickUp)
+        v.key(.Backspace, ui.Mods {}, .PickUp)
+        if p.at is .Some(i) { v.key(.Right, ui.Mods {}, .PickGo(std.path.join(p.dir, p.folders[i]))) }
+        v.col("card", ui.Box { w: .Fixed(620.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if p.moving { l.say("Переместить $what", "Move $what") } else { l.say("Копировать $what", "Copy $what") }, v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text)))
+            v.row("where", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0), radius: 8.0, bg: .Some(k.well) }) }) { mut v =>
+                v.row("up", ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(k.well), hover_bg: .Some(k.lit(k.lit(k.well))) }) }) { mut v =>
+                    v.on_click(.PickUp)
+                    icon("icon", I_UP, 15.0, if p.dir == "/" { k.muted } else { k.mid }, mut v)
+                }
+                // The end of a long path says more than its start.
+                let steps = crumbs(p.dir, a.home, a.bin, 4, l)
+                let names: Vec<str> = []
+                for s in steps { names.push(s.name.clone()) }
+                v.text_box("path", fit(std.text.join(names, "  /  "), 510.0, ui.Font.sized(13.5, ui.FACE_MEDIUM), mut v), .Fill, .Hug, v.style(text_style(13.5, ui.FACE_MEDIUM, k.text)))
+            }
+            v.row("middle", ui.Box { h: .Fixed(PICK_SHOWN.to_f32() * ITEM_H), gap: 14.0 }) { mut v =>
+                v.col("places", ui.Box { w: .Fixed(168.0), h: .Fill }) { mut v =>
+                    let shown: u64 = 0
+                    for i in 0..a.places.len() {
+                        let q: view Place = a.places[i]
+                        if q.path.is_empty() || q.section() == 3 || q.kind == PlaceKind.DiskBin || shown == PICK_SHOWN { continue }
+                        shown += 1
+                        let base = if q.path == p.dir { k.pick } else { k.pop }
+                        v.row_ix(i, ui.Box { h: .Fixed(ITEM_H), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(base), hover_bg: .Some(k.lit(base)) }) }) { mut v =>
+                            v.on_click(.PickGo(q.path.clone()))
+                            icon("icon", place_icon(q.kind), 15.0, k.mid, mut v)
+                            v.text_box("name", fit(q.name, 122.0, ui.Font.sized(13.0, 0), mut v), .Fill, .Hug, v.style(text_style(13.0, 0, k.text)))
+                        }
+                    }
+                }
+                v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+                v.col("folders", ui.Box { h: .Fill }) { mut v =>
+                    if p.folders.is_empty() { v.row("none", ui.Box { h: .Fixed(ITEM_H), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0) }) }) { mut v => v.text("text", if p.problem.is_empty() { l.say("Папок внутри нет", "No folders inside") } else { p.problem.clone() }, dim) } }
+                    for i in p.top..std.num.min(p.top + PICK_SHOWN, p.folders.len()) {
+                        let base = if p.at == .Some(i) { k.pick } else { k.pop }
+                        v.row_ix(i, ui.Box { h: .Fixed(ITEM_H), align: .Center, gap: 11.0, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(base), hover_bg: .Some(k.lit(base)) }) }) { mut v =>
+                            v.on_click(.PickGo(std.path.join(p.dir, p.folders[i])))
+                            folder_icon(18.0, k, mut v)
+                            v.text_box("name", fit(p.folders[i], 320.0, ui.Font.sized(13.5, 0), mut v), .Fill, .Hug, text)
+                        }
+                    }
+                }
+                v.on_input { move ev => match ev.kind { .Wheel { dy, .. } => .Send(.PickScroll(if dy > 0.0 { 3 } else { -3 })), _ => .Pass } }
+            }
+            v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("why", if p.folders.len() > PICK_SHOWN && !dead { l.say("Папок: ${p.folders.len()}", "Folders: ${p.folders.len()}") } else if p.problem.is_empty() { why } else { "" }, .Fill, .Hug, dim)
+                prompt_button("cancel", l.say("Отмена", "Cancel"), plain, v.style(text_style(13.0, 0, k.text)), .Dismiss, mut v)
+                let fill = if dead { k.well } else { k.accent }
+                let main = v.style(ui.Style { radius: 8.0, bg: .Some(fill), hover_bg: .Some(if dead { fill } else { ui.Color.over_srgb(k.accent, k.text, 0.12) }) })
+                v.row("ok", ui.Box { w: .Fixed(160.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: main }) { mut v =>
+                    if !dead { v.on_click(.PickDone) }
+                    v.text("label", if p.moving { l.say("Переместить сюда", "Move here") } else { l.say("Копировать сюда", "Copy here") }, v.style(text_style(13.0, ui.FACE_SEMIBOLD, if dead { k.muted } else { k.on_accent })))
+                }
+            }
+        }
+    }
+}

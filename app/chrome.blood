@@ -4,7 +4,7 @@ namespace fm.app
 priv fn place_icon(kind: PlaceKind) -> str {
     match kind {
         .Home => I_HOME, .Desktop => I_DESKTOP, .Downloads => I_DOWNLOAD, .Documents => I_DOCUMENT, .Pictures => I_PICTURE, .Videos => I_VIDEO
-        .Music => I_MUSIC, .Mark => I_FOLDER, .Disk => I_DISK, .Stick => I_STICK, .Bin => I_TRASH
+        .Music => I_MUSIC, .Mark => I_FOLDER, .Disk => I_DISK, .Stick => I_STICK, .DiskBin => I_TRASH, .Bin => I_TRASH
     }
 }
 
@@ -272,6 +272,8 @@ priv fn shortcuts(a: App, mut v: ui.View<Msg>) {
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
     v.key(.F { n: 2 }, ui.Mods {}, .Rename)
+    v.key(.Char { ch: 'm' }, ui.Mods { cmd: true, shift: true }, .MoveTo)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .CopyTo)
     v.key(.Delete, ui.Mods {}, .Trash)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewFolder)
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .ToggleHidden)

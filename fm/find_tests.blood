@@ -110,24 +110,53 @@ test "archives are known by their ending" {
     assert archive_kind("a.tar.gz") == .Some(ArchiveKind.Tar) && archive_kind("a.tgz") == .Some(ArchiveKind.Tar)
     assert archive_kind("log.gz") == .Some(ArchiveKind.Gz) && archive_kind("x.tar.zst") == .Some(ArchiveKind.Tar)
     assert archive_kind("zip").is_none() && archive_kind(".gz").is_none() && archive_kind("отчёт.pdf").is_none()
-    let .Some(rar) = archive_kind("a.rar") else { assert false; return }
-    assert rar.missing() == "unrar" && unpack_run("/d/a.rar", "/d/s", ZipFacts {}).is_none()
+    assert archive_kind("a.part2.rar") == .Some(ArchiveKind.Rar) && archive_kind("a.7z.001") == .Some(ArchiveKind.SevenZip) && archive_kind("a.001").is_none()
     assert stem_of("v1.2.tar.xz") == "v1.2" && stem_of("...gz") == "archive"
+    assert stem_of("a.part01.rar") == "a" && stem_of("b.7Z.003") == "b" && stem_of("part1.rar") == "part1"
+    assert first_volume("/d/a.part03.rar") == "/d/a.part01.rar" && first_volume("/d/a.PART12.RAR") == "/d/a.PART01.RAR"
+    assert first_volume("/d/a.7z.002") == "/d/a.7z.001" && first_volume("/d/report2.rar") == "/d/report2.rar"
+}
+
+/// The programs in the order they would be tried.
+priv fn ways_text(runs: Vec<Run>) -> str {
+    let names: Vec<str> = []
+    for r in runs { names.push(r.tool.clone()) }
+    std.text.join(names, " ")
+}
+
+test "installed programs come first and libarchive last" {
+    let all = known_tools()
+    let bare: Vec<str> = ["tar", "gzip", "python3"]
+    let none: Vec<str> = []
+    assert ways_text(unpack_ways("/d/a.rar", "/d/s", ZipFacts {}, all)) == "unrar 7zz unar libarchive"
+    assert ways_text(unpack_ways("/d/a.rar", "/d/s", ZipFacts {}, bare)) == "libarchive"
+    assert ways_text(unpack_ways("/d/a.7z", "/d/s", ZipFacts {}, ["7za", "python3"])) == "7za libarchive"
+    assert ways_text(unpack_ways("/d/a.zip", "/d/s", ZipFacts {}, all)) == "unzip 7zz libarchive"
+    assert ways_text(unpack_ways("/d/a.tgz", "/d/s", ZipFacts {}, all)) == "tar libarchive"
+    assert ways_text(unpack_ways("/d/a.gz", "/d/s", ZipFacts {}, bare)) == "gzip" && unpack_ways("/d/a.rar", "/d/s", ZipFacts {}, none).is_empty()
+    assert ways_text(pack_ways("/d", ["a"], "/d/s", .SevenZip, all)) == "7zz libarchive" && ways_text(pack_ways("/d", ["a"], "/d/s", .Zip, bare)) == "libarchive"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/7z", "")?
+        assert installed_tools("/bin:/usr/bin") == ["7z"]
+    }
+    // A full disk or a password stops the next program just the same.
+    assert worth_another("File CRC error") && !worth_another("Wrong password?") && !worth_another("No space left on device")
 }
 
 test "unpacking never lets a name become an option or a pattern" {
-    let .Some(z) = unpack_run("/d[1]/-a[1]*\\?.zip", "/d[1]/s", ZipFacts { dos: "CP866" }) else { assert false; return }
+    let z = unpack_ways("/d[1]/-a[1]*\\?.zip", "/d[1]/s", ZipFacts { dos: "CP866" }, known_tools())[0].clone()
     assert z.args[z.args.len() - 1] == "/d[1]/-a[[]1][*]\\\\[?].zip"
     assert z.args.contains("CP866") && z.tool == "unzip" && z.program == "env"
     assert unzip_spelling("/d/a\\b.zip") == "/d/a\\b.zip"
-    let .Some(g) = unpack_run("/d/-x.gz", "/d/s", ZipFacts {}) else { assert false; return }
+    let g = unpack_ways("/d/-x.gz", "/d/s", ZipFacts {}, known_tools())[0].clone()
     assert g.out_path == "/d/s/-x" && g.args[g.args.len() - 1] == "/d/-x.gz"
 }
 
 test "packing passes every name as it is" {
-    let z = pack_run("/d", ["-rf", "@", "*"], "/d/s", .Zip)
+    let z = pack_ways("/d", ["-rf", "@", "*"], "/d/s", .Zip, known_tools())[0].clone()
     assert std.text.join(z.args.slice(z.args.len() - 4, z.args.len()), " ") == "-- ./-rf ./@ ./*" && z.cwd == "/d"
-    let t = pack_run("/d", ["-rf", "a\\n"], "/d/s", .TarXz)
+    let t = pack_ways("/d", ["-rf", "a\\n"], "/d/s", .TarXz, known_tools())[0].clone()
     assert std.text.join(t.args.slice(t.args.len() - 3, t.args.len()), " ") == "-- -rf a\\n"
     assert pack_name("/d", ["отчёт.v2.pdf"], false, .Zip) == "отчёт.v2.zip"
     assert pack_name("/d", ["v1.2"], true, .TarZst) == "v1.2.tar.zst"
@@ -258,6 +287,9 @@ test "failures of the programs become short reasons" {
     assert explain_run("tar", 2, "tar: a: Cannot write: No space left on device", .Ru) == "на диске нет места"
     assert explain_run("tar", 2, "xz: (stdin): Unexpected end of input", .En) == "the archive is damaged or incomplete"
     assert explain_run("tar", 2, "tar: This does not look like a tar archive", .En) == "this isn't an archive, or it's damaged"
+    assert explain_run("7z", 2, "ERROR: Data Error in encrypted file. Wrong password?", .Ru) == "архив защищён паролем"
+    assert explain_run("unrar", 3, "Cannot find volume a.part2.rar", .En) == "a part of the archive is missing"
+    assert explain_run("libarchive", 1, "libarchive: Truncated 7-Zip file header", .En) == "the archive is damaged or incomplete"
     assert explain_run("zip", 9, "\n strange \n", .En) == "zip: strange" && explain_run("zip", 9, "", .En) == "zip failed with code 9"
 }
 

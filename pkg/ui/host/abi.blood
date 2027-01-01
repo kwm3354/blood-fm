@@ -644,6 +644,9 @@ pub extern service WindowHost {
     /// What changed in the system since the last call, announced by an F12 key press: 1 is disks, 2 is
     /// the desktop's settings.
     fn system_changed() -> u64 = "blood_ui_system_changed"
+    /// What the next window shows until its first frame: lines of `X Y W H RRGGBB`, the first one being
+    /// the ground. Only on X11.
+    fn first_look(rects: [u8]) -> u64 = "blood_ui_first_look"
     /// Keeps a file list on the clipboard without a window until another program copies something.
     fn clipboard_hold(list: [u8]) -> u64 = "blood_ui_clipboard_hold"
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"

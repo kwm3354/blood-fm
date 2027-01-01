@@ -99,7 +99,7 @@ pub enum Msg {
     AlwaysApp
     Properties
     Unpack
-    /// `.zip` or `.tar.xz`.
+    /// `.zip`, `.7z` or `.tar.xz`.
     Pack(str)
     StopArchives
     /// What to do with files whose names are taken.
@@ -108,10 +108,29 @@ pub enum Msg {
     MoveMark { place: u64, up: bool }
     NameMark(u64)
     NewWindow
+    /// Opens the window to choose where the files go.
+    MoveTo
+    CopyTo
+    PickGo(str)
+    PickUp
+    PickStep(i64)
+    PickScroll(i64)
+    PickDone
+    /// Pastes into the chosen folder.
+    PasteInto
+    /// A new folder with the chosen files in it.
+    Gather
+    BatchRule(fm.NameRule)
+    EditMore(ui.FieldChange)
+    SubmitBatch
+    /// The second page of the menu.
+    PackMenu { x: f32, y: f32, many: bool }
+    /// New permissions for the file in the properties window.
+    SetAccess(u64)
 }
 
 @derive(Copy)
-pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool, pub place: Option<u64> = .None }
+pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool, pub place: Option<u64> = .None, pub packing: bool = false }
 
 /// The open name prompt: a new folder, or a new name for `renaming`.
 pub struct Prompt {
@@ -119,6 +138,8 @@ pub struct Prompt {
     pub renaming: Option<str> = .None
     /// The folder of the bookmark being renamed. The folder itself keeps its name.
     pub mark: Option<str> = .None
+    /// The new folder takes the chosen files in.
+    pub gather: bool = false
     pub error: str = ""
 }
 
@@ -168,7 +189,7 @@ pub enum Onto { Nothing, Row(u64), Place(u64) }
 
 /// Where the window should put the keyboard next.
 @derive(Copy, Eq)
-pub enum Focus { Stay, Files, Prompt, Find, Path }
+pub enum Focus { Stay, Files, Prompt, Batch, Find, Path }
 
 /// Files being carried by the mouse, and what is under it.
 @derive(Copy)
@@ -284,6 +305,16 @@ pub struct App {
     pub use_app: Option<u64> = .None
     pub props: Option<Props> = .None
     pub squeeze: Vec<Squeeze> = []
+    pub picker: Option<Picker> = .None
+    /// Where files were last moved or copied to.
+    pub last_target: str = ""
+    pub batch: Option<Batch> = .None
+    /// The user's number, as the system writes it.
+    pub uid: str = ""
+    /// A file waiting for new permissions.
+    pub chmod: Option<(str, u64)> = .None
+    /// Something may have come into the trash of a disk, or gone from it.
+    pub bins_stale: bool = false
     /// What the archive programs are doing now.
     pub busy: str = ""
     pub stop_busy: bool = false
@@ -291,6 +322,8 @@ pub struct App {
     pub unread: bool = false
     /// The open path or name field, with its selection.
     pub edit: ui.TextField = ui.TextField {}
+    /// The second field of a window that has two.
+    pub edit_more: ui.TextField = ui.TextField {}
     /// Files waiting to be deleted for good.
     pub wipe: Vec<str> = []
     /// A folder of erased files waiting to be removed from the disk.
@@ -319,10 +352,28 @@ priv fn clamp_scroll(mut a: App) {
 }
 
 /// The trash itself is open.
-pub fn App.in_bin(a: App) -> bool { !a.bin.is_empty() && a.hist.current == a.bin }
+pub fn App.in_bin(a: App) -> bool { a.is_bin(a.hist.current) }
+
+/// The home trash, or that of a disk.
+pub fn App.is_bin(a: App, path: str) -> bool { (!a.bin.is_empty() && path == a.bin) || fm.disk_of_bin(path) is .Some(_) }
+
+/// Every trash that has something in it.
+pub fn App.bins(a: App) -> Vec<str> {
+    let out: Vec<str> = [a.bin.clone()]
+    for p in a.places { if p.kind == PlaceKind.DiskBin { out.push(p.path.clone()) } }
+    move out
+}
 
 /// The trash or a folder in it is open: nothing can be put or renamed there.
-pub fn App.locked(a: App) -> bool { a.in_bin() || (!a.bin.is_empty() && a.hist.current.starts_with("${a.bin}/")) }
+pub fn App.locked(a: App) -> bool {
+    let at = a.hist.current.clone()
+    loop {
+        if a.is_bin(at) { return true }
+        let .Some(up) = std.path.parent_view(at) else { return false }
+        let next = up.to_owned()
+        at = move next
+    }
+}
 
 priv fn say_locked(mut a: App) { a.status = a.lang.say("В корзине так нельзя. Сначала восстановите файл", "Not in the trash. Restore the file first") }
 
@@ -467,6 +518,8 @@ priv fn arrive(mut a: App) needs { std.sys.Fs } {
     a.scroll = 0.0
     a.focus = .Files
     use_view(mut a)
+    // The trash of a disk shows only while there is something in it.
+    for p in a.places { if p.kind == PlaceKind.DiskBin { a.bins_stale = true } }
     a.load()
 }
 
@@ -490,11 +543,12 @@ priv fn restore(mut a: App) needs { std.sys.Fs } {
     if !a.in_bin() { return }
     let names = a.picked_names()
     if names.is_empty() { return }
+    a.bins_stale = true
     let done: u64 = 0
     let last = ""
     let trouble = ""
     for name in names {
-        let r = fm.restore(a.bin, name, a.lang)
+        let r = fm.restore(a.hist.current, name, a.lang)
         if r.problem.is_empty() {
             done += 1
             last = r.path.clone()
@@ -510,7 +564,8 @@ priv fn erase(mut a: App) needs { std.sys.Fs } {
     let .Some(c) = std.mem.replace(mut a.confirm, .None) else { return }
     if !c.paths.is_empty() { a.wipe = c.paths.clone(); return }
     if !a.in_bin() { return }
-    let r = fm.expunge(a.bin, c.names)
+    let r = fm.expunge(a.hist.current, c.names)
+    a.bins_stale = true
     a.burn = r.dir.clone()
     a.load()
     a.status = if r.left == 0 { a.lang.say("Удалено навсегда: ${r.gone}", "Deleted for good: ${r.gone}") }
@@ -582,14 +637,6 @@ priv fn take(mut a: App, cutting: bool) {
     a.clip_out = .Some(file_list_text(a.clip, cutting))
 }
 
-/// Where a file name ends and its extension begins. `.bashrc` is all name.
-priv fn stem_len(name: str) -> u64 {
-    let at = name.len()
-    for i in 1..name.len() { if name.byte(i) == 46 { at = i } }
-    if at > 4 && name[0..at].ends_with(".tar") { at -= 4 }
-    at
-}
-
 /// Whether one of the chosen entries is a folder.
 priv fn App.picked_entry_is_dir(a: App) -> bool {
     for row in 0..a.rows.len() { if a.marks[row] && a.entries[a.rows[row]].kind == std.sys.FileKind.Dir { return true } }
@@ -617,13 +664,13 @@ priv fn resolve(mut a: App, how: fm.Conflict) {
 }
 
 /// Hands the clipboard's files to a new job; a cut list can be pasted once.
-priv fn paste(mut a: App) needs { std.sys.Fs } {
+priv fn paste(mut a: App, into: str) needs { std.sys.Fs } {
     if a.clip.is_empty() {
         a.status = a.lang.say("В буфере обмена нет файлов", "No files on the clipboard")
         return
     }
     a.status = ""
-    let spec = fm.JobSpec { paths: a.clip.clone(), into: a.hist.current.clone(), moving: a.cutting }
+    let spec = fm.JobSpec { paths: a.clip.clone(), into: into.clone(), moving: a.cutting }
     begin(mut a, move spec)
     if a.cutting {
         a.clip = []
@@ -705,7 +752,7 @@ priv fn release(mut a: App, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
     let .Some(into) = a.folder_of(onto) else { return }
     let paths = a.picked_paths()
     if paths.is_empty() { return }
-    if into == a.bin {
+    if a.is_bin(into) {
         if !a.locked() { a.trash = move paths }
         return
     }
@@ -820,6 +867,13 @@ priv fn submit(mut a: App) needs { std.sys.Fs } {
     let name = p.text.trim()
     if p.mark is .Some(path) { a.name_mark = .Some((path.clone(), move name)); a.focus = .Files; return }
     let problem = name_problem(name, a.lang)
+    if p.gather {
+        if problem.is_empty() { problem = gather(mut a, name) }
+        if problem.is_empty() { return }
+        p.error = move problem
+        a.prompt = .Some(move p)
+        return
+    }
     // A file found in a folder below stays there.
     let dir = if p.renaming is .Some(from) { std.path.parent(from) ?? a.hist.current.clone() } else { a.hist.current.clone() }
     if problem.is_empty() { problem = apply_name(dir, name, p.renaming, a.lang) }
@@ -827,7 +881,8 @@ priv fn submit(mut a: App) needs { std.sys.Fs } {
         let made = std.path.join(dir, name)
         if p.renaming is .Some(from) { if from != made { a.done.push(fm.renamed_step(from, made)) } } else { a.done.push(.MadeFolder { path: move made }) }
     } else {
-        a.prompt = .Some(Prompt { error: move problem, text: p.text.clone(), renaming: p.renaming.clone() })
+        p.error = move problem
+        a.prompt = .Some(move p)
         return
     }
     a.load()
@@ -922,7 +977,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .Copy => take(mut a, false)
         .Cut => take(mut a, true)
-        .Paste => if a.locked() { say_locked(mut a) } else { paste(mut a) }
+        .Paste => if a.locked() { say_locked(mut a) } else { paste(mut a, a.hist.current.clone()) }
         .Menu { x, y, row } => {
             // A right click on a chosen file is about all of them.
             if row is .Some(r) {
@@ -937,10 +992,12 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.prompt = .None
             a.confirm = .None
             a.ask = .None
-            if a.chooser is .Some(_) || a.props is .Some(_) {
+            if a.chooser is .Some(_) || a.props is .Some(_) || a.picker is .Some(_) || a.batch is .Some(_) {
                 // The search stays open behind a window.
                 a.chooser = .None
                 a.props = .None
+                a.picker = .None
+                a.batch = .None
                 a.focus = .Files
                 return
             }
@@ -963,17 +1020,20 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .Rename => {
             if a.locked() { say_locked(mut a); return }
+            if a.picked > 1 { open_batch(mut a); return }
             let .Some(path) = a.selected_path() else { return }
             let name = (std.path.file_name(path) ?? "").clone()
             let is_dir = a.picked_entry_is_dir()
-            edit_text(mut a, name, if is_dir { name.len() } else { stem_len(name) })
+            edit_text(mut a, name, if is_dir { name.len() } else { fm.stem_end(name) })
             a.prompt = .Some(Prompt { text: move name, renaming: .Some(path.clone()) })
             a.focus = .Prompt
         }
         .Name(text) => {
             let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
             a.edit.set(text)
-            a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone(), mark: p.mark.clone() })
+            p.text = move text
+            p.error = ""
+            a.prompt = .Some(move p)
         }
         .SubmitName => submit(mut a)
         .Trash => {
@@ -1005,7 +1065,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             let .Some(got) = std.mem.replace(mut a.incoming, .None) else { return }
             if got.paths.is_empty() { return }
             let into = a.folder_of(a.onto(got.x, got.y)) ?? a.hist.current.clone()
-            if into == a.bin || (a.locked() && into == a.hist.current) { say_locked(mut a); return }
+            if a.is_bin(into) || (a.locked() && into == a.hist.current) { say_locked(mut a); return }
             begin(mut a, fm.JobSpec { paths: got.paths.clone(), into: move into, moving: false })
         }
         .SetGrid { on, view } => {
@@ -1063,7 +1123,11 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         .Edit(change) => {
             let _ = a.edit.apply_change(change)
             let text = a.edit.value.clone()
-            if a.prompt is .Some(p) { a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone(), mark: p.mark.clone() }) }
+            if std.mem.replace(mut a.prompt, .None) is .Some(p) {
+                p.text = move text
+                p.error = ""
+                a.prompt = .Some(move p)
+            }
             else if a.typing is .Some(_) { a.typing = .Some(move text) }
         }
         .SubmitPath => {
@@ -1128,10 +1192,14 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.chooser = .Some(move c)
         }
         .Properties => open_props(mut a)
-        .Unpack => for path in a.picked_paths() {
-            let .Some(kind) = fm.archive_kind(short_name(path)) else { continue }
-            if !kind.missing().is_empty() { a.status = a.lang.say("Архивы ${badge(path)} пока не поддерживаются", "${badge(path)} archives aren't supported yet"); continue }
-            a.squeeze.push(Squeeze { format: "", folder: std.path.parent(path) ?? "/", names: [path.clone()] })
+        .Unpack => {
+            // All parts of a split archive are one archive.
+            let seen: Set<str> = Set.new()
+            for path in a.picked_paths() {
+                let first = fm.first_volume(path)
+                if fm.archive_kind(short_name(path)) is .None || !seen.insert(first.clone()) { continue }
+                a.squeeze.push(Squeeze { format: "", folder: std.path.parent(path) ?? "/", names: [move first] })
+            }
         }
         .Pack(format) => {
             if a.locked() || a.picked == 0 { return }
@@ -1159,6 +1227,27 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.focus = .Prompt
         }
         .NewWindow => a.window = .Some(a.hist.current.clone())
+        .MoveTo => open_picker(mut a, true)
+        .CopyTo => open_picker(mut a, false)
+        .PickGo(dir) => pick_go(mut a, dir)
+        .PickUp => if a.picker is .Some(p) { let up = std.path.parent(p.dir) ?? "/"; pick_go(mut a, up) }
+        .PickStep(by) => pick_step(mut a, by, false)
+        .PickScroll(by) => pick_step(mut a, by, true)
+        .PickDone => pick_done(mut a)
+        .PasteInto => if a.selected_path() is .Some(path) { paste(mut a, path) }
+        .Gather => {
+            if a.locked() { say_locked(mut a); return }
+            if a.picked == 0 { return }
+            let name = a.lang.say("Новая папка", "New folder")
+            edit_text(mut a, name, name.len())
+            a.prompt = .Some(Prompt { text: name.clone(), gather: true })
+            a.focus = .Prompt
+        }
+        .BatchRule(rule) => batch_rule(mut a, rule)
+        .EditMore(change) => { let _ = a.edit_more.apply_change(change) }
+        .SubmitBatch => submit_batch(mut a)
+        .PackMenu { x, y, many } => a.menu = .Some(Menu { x, y, on_file: true, many, packing: true })
+        .SetAccess(mode) => if a.props is .Some(p) { a.chmod = .Some((p.paths[0].clone(), mode)) }
         .DropMark(i) => if i < a.places.len() { a.drop_mark = .Some(a.places[i].path.clone()) }
     }
 }

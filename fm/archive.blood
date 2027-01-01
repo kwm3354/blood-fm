@@ -1,4 +1,5 @@
-/// Packing and unpacking with the system's own programs. Nothing is run here: a `Run` says what to start.
+/// Packing and unpacking with the programs that are installed, the best one first. Nothing is run here:
+/// a `Run` says what to start, and when it fails the next one may still do.
 /// New files appear in a fresh staging folder first and get their final name only once they are whole.
 namespace fm
 
@@ -18,7 +19,7 @@ pub struct Run {
 pub enum ArchiveKind { Zip, Tar, Gz, Xz, Zst, Bz2, SevenZip, Rar }
 
 @derive(Copy, Eq)
-pub enum PackFormat { Zip, TarXz, TarZst }
+pub enum PackFormat { Zip, TarXz, TarZst, SevenZip }
 
 /// The longer endings stand first: `a.tar.gz` is a tar, not a lone gzip.
 priv fn endings() -> Vec<(str, ArchiveKind)> {
@@ -32,7 +33,34 @@ priv fn endings() -> Vec<(str, ArchiveKind)> {
 
 priv struct Split { stem: str, kind: ArchiveKind }
 
+/// A file of a split archive: `a.part02.rar` or `a.7z.002`. The number is `name[from..to]`.
+@derive(Copy)
+priv struct Volume { stem: u64, from: u64, to: u64, kind: ArchiveKind }
+
+priv fn volume_of(name: str) -> Option<Volume> {
+    let low = std.text.ascii_lower_str(name)
+    let to = if low.ends_with(".rar") { low.len() - 4 } else { low.len() }
+    let from = to
+    while from > 0 && low.byte(from - 1) >= '0' && low.byte(from - 1) <= '9' { from -= 1 }
+    if from == to { return .None }
+    let (before, kind): (str, ArchiveKind) = if to < low.len() { (".part", .Rar) } else { (".7z.", .SevenZip) }
+    if from <= before.len() || !low[0..from].ends_with(before) { return .None }
+    .Some(Volume { stem: from - before.len(), from, to, kind })
+}
+
+/// The file of a split archive that the others are found from. Any other path stays as it is.
+pub fn first_volume(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let .Some(v) = volume_of(name) else { return path.clone() }
+    let out = path[0..path.len() - name.len() + v.from].clone()
+    for _ in v.from + 1..v.to { out.push("0") }
+    out.push("1")
+    out.push(name[v.to..name.len()])
+    move out
+}
+
 priv fn split_name(name: str) -> Option<Split> {
+    if volume_of(name) is .Some(v) { return .Some(Split { stem: name[0..v.stem].clone(), kind: v.kind }) }
     let low = std.text.ascii_lower_str(name)
     for e in endings() {
         let (ending, kind) = e
@@ -46,11 +74,6 @@ priv fn split_name(name: str) -> Option<Split> {
 pub fn archive_kind(name: str) -> Option<ArchiveKind> {
     let .Some(s) = split_name(name) else { return .None }
     .Some(s.kind)
-}
-
-/// The program that opens this kind, when it's one this file manager doesn't work with. Empty is fine.
-pub fn ArchiveKind.missing(k: ArchiveKind) -> str {
-    match k { .SevenZip => "7z", .Rar => "unrar", _ => "" }
 }
 
 /// The name without the archive ending. `...gz` must not become `..`, which is another folder.
@@ -198,7 +221,7 @@ priv fn mark_utf8(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// `env` starts `tool` with English messages, which `explain_run` knows, and without the user's own defaults.
 priv fn run_tool(tool: str, move args: Vec<str>) -> Run {
-    let all: Vec<str> = ["-u", "TAR_OPTIONS", "-u", "UNZIP", "-u", "UNZIPOPT", "-u", "ZIP", "-u", "ZIPOPT", "LC_ALL=C.UTF-8", "XZ_OPT=-T0", tool.clone()]
+    let all: Vec<str> = ["-u", "TAR_OPTIONS", "-u", "UNZIP", "-u", "UNZIPOPT", "-u", "ZIP", "-u", "ZIPOPT", "-u", "RARINISWITCHES", "LC_ALL=C.UTF-8", "XZ_OPT=-T0", tool.clone()]
     all.append_cloned(args)
     Run { program: "env", args: move all, tool: tool.clone() }
 }
@@ -212,43 +235,100 @@ priv fn unzip_spelling(path: str) -> str {
     std.path.join(std.path.parent(path) ?? "/", safe)
 }
 
-/// How to unpack the archive at the absolute `path` into `staging`. Nothing for a kind that isn't supported.
-/// `facts` matter for a zip only.
-pub fn unpack_run(path: str, staging: str, facts: ZipFacts) -> Option<Run> {
+/// Every program any archive may be opened or made with.
+priv fn known_tools() -> Vec<str> { ["unzip", "zip", "tar", "gzip", "xz", "zstd", "bzip2", "7zz", "7z", "7za", "unrar", "unrar-nonfree", "unar", "python3"] }
+
+/// Those of them that are installed. `path` is the `PATH` variable.
+pub fn installed_tools(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = known_tools()
+    out.retain { t => on_path(t, path) }
+    move out
+}
+
+/// The first of `names` that is installed, or empty text. They are the same program under different names.
+priv fn either(names: Vec<str>, has: Vec<str>) -> str {
+    for n in names { if has.contains(n) { return n.clone() } }
+    ""
+}
+
+priv fn seven_zip(has: Vec<str>) -> str { either(["7zz", "7z", "7za"], has) }
+
+priv fn libarchive_run(move args: Vec<str>) -> Run {
+    let all: Vec<str> = ["-I", "-c", LIBARCHIVE_TOOL.clone()]
+    all.append_cloned(args)
+    let run = run_tool("python3", move all)
+    run.tool = "libarchive"
+    move run
+}
+
+/// How to unpack the archive at the absolute `path` into the empty folder `staging`, the best way first.
+/// `facts` matter for a zip only, and `has` is what `installed_tools` found.
+pub fn unpack_ways(path: str, staging: str, facts: ZipFacts, has: Vec<str>) -> Vec<Run> {
     let name = std.path.file_name(path) ?? ""
-    let .Some(kind) = archive_kind(name) else { return .None }
-    let tool = match kind {
-        // The empty password keeps `unzip` from asking for one, and `-^` keeps newlines in names.
-        .Zip => return .Some(run_tool("unzip", ["-q", "-n", "-^", "-P", "", "-O", facts.dos.clone(), "-I", facts.unix.clone(), "-d", staging.clone(), unzip_spelling(path)]))
-        // `tar` sees the compression itself. Without `--no-overwrite-dir` an entry `./` could lock the staging folder.
-        .Tar => return .Some(run_tool("tar", ["-x", "--force-local", "--no-overwrite-dir", "-f", path.clone(), "-C", staging.clone()]))
-        .Gz => "gzip"
-        .Xz => "xz"
-        .Zst => "zstd"
-        .Bz2 => "bzip2"
-        _ => return .None
+    let .Some(kind) = archive_kind(name) else { return [] }
+    let out: Vec<Run> = []
+    let alone = match kind { .Gz => "gzip", .Xz => "xz", .Zst => "zstd", .Bz2 => "bzip2", _ => "" }
+    if !alone.is_empty() {
+        if has.contains(alone) {
+            let run = run_tool(alone, ["-d", "-c", "--", path.clone()])
+            run.out_path = std.path.join(staging, stem_of(name))
+            out.push(move run)
+        }
+        return move out
     }
-    let run = run_tool(tool, ["-d", "-c", "--", path.clone()])
-    run.out_path = std.path.join(staging, stem_of(name))
-    .Some(move run)
+    // The empty password keeps `unzip` from asking for one, and `-^` keeps newlines in names.
+    if kind == ArchiveKind.Zip && has.contains("unzip") { out.push(run_tool("unzip", ["-q", "-n", "-^", "-P", "", "-O", facts.dos.clone(), "-I", facts.unix.clone(), "-d", staging.clone(), unzip_spelling(path)])) }
+    // `tar` sees the compression itself. Without `--no-overwrite-dir` an entry `./` could lock the staging folder.
+    if kind == ArchiveKind.Tar && has.contains("tar") { out.push(run_tool("tar", ["-x", "--force-local", "--no-overwrite-dir", "-f", path.clone(), "-C", staging.clone()])) }
+    if kind == ArchiveKind.Rar {
+        let unrar = either(["unrar", "unrar-nonfree"], has)
+        // No settings of the user's, no questions, nothing written over. The last slash makes it a folder.
+        if !unrar.is_empty() { out.push(run_tool(unrar, ["x", "-cfg-", "-idq", "-o-", "-p-", "--", path.clone(), "$staging/"])) }
+    }
+    let seven = seven_zip(has)
+    // It would unpack a compressed tar only to the tar.
+    if kind != ArchiveKind.Tar && !seven.is_empty() { out.push(run_tool(seven, ["x", "-bd", "-bso0", "-bsp0", "-aos", "-spd", "-p", "-o$staging", "--", path.clone()])) }
+    if kind == ArchiveKind.Rar && has.contains("unar") { out.push(run_tool("unar", ["-q", "-s", "-D", "-p", "", "-o", staging.clone(), path.clone()])) }
+    if has.contains("python3") { out.push(libarchive_run(["unpack", path.clone(), staging.clone()])) }
+    move out
 }
 
 pub fn PackFormat.ending(f: PackFormat) -> str {
-    match f { .Zip => ".zip", .TarXz => ".tar.xz", .TarZst => ".tar.zst" }
+    match f { .Zip => ".zip", .TarXz => ".tar.xz", .TarZst => ".tar.zst", .SevenZip => ".7z" }
 }
 
-/// How to pack `names`, which lie in the folder `dir`, into `staging`. Links are packed as links.
-pub fn pack_run(dir: str, names: Vec<str>, staging: str, format: PackFormat) -> Run {
-    let out = std.path.join(staging, "archive${format.ending()}")
-    let run = match format {
-        .Zip => run_tool("zip", ["-r", "-q", "-y", out, "--"])
-        .TarXz => run_tool("tar", ["-c", "--xz", "--force-local", "--no-unquote", "-f", out, "--"])
-        .TarZst => run_tool("tar", ["-c", "--zstd", "--force-local", "--no-unquote", "-f", out, "--"])
+/// How to pack `names`, which lie in the folder `dir`, into `staging`, the best way first. Links are packed as links.
+pub fn pack_ways(dir: str, names: Vec<str>, staging: str, format: PackFormat, has: Vec<str>) -> Vec<Run> {
+    let to = std.path.join(staging, "archive${format.ending()}")
+    let out: Vec<Run> = []
+    // To `zip` and `7z` names like `-` and `@` mean something; they drop the `./` again.
+    let plain: Vec<str> = []
+    for n in names { plain.push("./$n") }
+    if format == PackFormat.TarXz || format == PackFormat.TarZst {
+        if !has.contains("tar") { return move out }
+        let run = run_tool("tar", ["-c", if format == PackFormat.TarXz { "--xz" } else { "--zstd" }, "--force-local", "--no-unquote", "-f", to, "--"])
+        run.args.append_cloned(names)
+        out.push(move run)
+    } else {
+        if format == PackFormat.Zip && has.contains("zip") {
+            let run = run_tool("zip", ["-r", "-q", "-y", to.clone(), "--"])
+            run.args.append_cloned(plain)
+            out.push(move run)
+        }
+        let seven = seven_zip(has)
+        if !seven.is_empty() {
+            let run = run_tool(seven, ["a", if format == PackFormat.Zip { "-tzip" } else { "-t7z" }, "-bd", "-bso0", "-bsp0", "-snl", "-spd", "--", to.clone()])
+            run.args.append_cloned(plain)
+            out.push(move run)
+        }
+        if has.contains("python3") {
+            let args: Vec<str> = ["pack", to.clone()]
+            args.append_cloned(names)
+            out.push(libarchive_run(move args))
+        }
     }
-    // To `zip` the names `-` and `@` mean the standard input; it drops the `./` again.
-    for n in names { run.args.push(if format == PackFormat.Zip { "./$n" } else { n.clone() }) }
-    run.cwd = dir.clone()
-    move run
+    for i in 0..out.len() { out[i].cwd = dir.clone() }
+    move out
 }
 
 /// A name for the new archive: that of the only item, or of the folder they all lie in.
@@ -392,6 +472,11 @@ priv fn has_any(text: str, parts: Vec<str>) -> bool {
     false
 }
 
+/// Whether another program may do better where one failed. None can with a missing password or a full disk.
+pub fn worth_another(stderr: str) -> bool {
+    !has_any(std.text.ascii_lower_str(stderr), ["password", "encrypted", "no space left", "disk full", "wrote only", "read-only file system", "permission denied", "missing volume", "cannot find volume"])
+}
+
 /// Why `tool` failed, from its exit code and English messages. Empty when it worked.
 pub fn explain_run(tool: str, code: u64, stderr: str, lang: Lang) -> str {
     // 1 from `unzip` and 2 from `gzip` are remarks about a file that did unpack.
@@ -401,19 +486,20 @@ pub fn explain_run(tool: str, code: u64, stderr: str, lang: Lang) -> str {
     let refused = t.find(": cannot exec") ?? 0
     if refused > 0 { return explain_run(t[t[0..refused].rfind(" ") ?? 0..refused].trim(), 127, "", lang) }
     if code == 127 { return lang.say("не установлена программа, нужная для архива ($tool)", "a program this archive needs is missing ($tool)") }
-    if (tool == "unzip" && code == 82) || t.contains("password") { return lang.say("архив защищён паролем", "the archive needs a password") }
+    if (tool == "unzip" && code == 82) || has_any(t, ["password", "encrypted"]) { return lang.say("архив защищён паролем", "the archive needs a password") }
     if has_any(t, ["no space left", "disk full", "wrote only"]) { return lang.say("на диске нет места", "no space left on the disk") }
     if t.contains("read-only file system") { return lang.say("диск только для чтения", "the disk is read-only") }
     if t.contains("permission denied") { return lang.say("нет прав", "permission denied") }
     if t.contains("file name too long") { return lang.say("слишком длинное имя файла", "a file name is too long") }
     // The last two are files behind a link that the archive itself made.
     if has_any(t, ["member name contains", "exists but is not directory", "not a directory"]) { return lang.say("архив пытается выйти за пределы своей папки", "the archive tries to write outside its folder") }
+    if has_any(t, ["missing volume", "cannot find volume", "start of this file is", "unexpected end of archive: volume"]) { return lang.say("не хватает одной из частей архива", "a part of the archive is missing") }
     if t.contains("file changed as we read it") { return lang.say("файлы менялись во время упаковки", "the files changed while being packed") }
-    if has_any(t, ["unsupported compression method", "need pk compat"]) { return lang.say("неизвестный способ сжатия", "unknown compression method") }
-    if has_any(t, ["unexpected end", "unexpected eof", "premature end", "ends unexpectedly", "cannot hard link", "bad crc", "crc error", "checksum", "corrupt", "invalid compressed data", "data integrity", "end-of-central-directory"]) {
+    if has_any(t, ["unsupported compression method", "unsupported method", "need pk compat"]) { return lang.say("неизвестный способ сжатия", "unknown compression method") }
+    if has_any(t, ["unexpected end", "unexpected eof", "premature end", "ends unexpectedly", "cannot hard link", "bad crc", "crc error", "checksum", "corrupt", "invalid compressed data", "data integrity", "data error", "crc failed", "headers error", "truncated", "damaged", "too small block", "end-of-central-directory"]) {
         return lang.say("архив повреждён или скачан не полностью", "the archive is damaged or incomplete")
     }
-    if has_any(t, ["not look like a tar", "not in gzip format", "not recognized", "unsupported format", "not a bzip2"]) {
+    if has_any(t, ["not look like a tar", "not in gzip format", "not recognized", "unsupported format", "not a bzip2", "unrecognized archive format", "open the file as", "is not rar archive"]) {
         return lang.say("это не архив или он повреждён", "this isn't an archive, or it's damaged")
     }
     if has_any(t, ["no such file", "cannot find or open"]) { return lang.say("файл не найден", "file not found") }

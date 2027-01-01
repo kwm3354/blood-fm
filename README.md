@@ -42,13 +42,15 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 - Can be the default file manager, including for "Show in folder" in browsers and other programs.
 - Undo and redo for pasting, renaming, new folders and the trash.
 - A question when a pasted name is already taken: keep both, replace or skip.
-- "Open with", and properties with the size of a folder.
-- Packing into zip and tar.xz, unpacking zip, tar, gz, xz, zst and bz2. This runs in the background and finishes even if you close the window.
+- "Move to" and "Copy to" with a window to choose the folder.
+- Renaming many files at once, by replacing text or from a pattern with numbers, with the new names shown first. All of them or none, and undone in one step.
+- "Open with", and properties with the size of a folder and permissions you can change.
+- Packing into zip, 7z and tar.xz, unpacking zip, 7z, rar, tar, gz, xz, zst and bz2, split archives too. It uses the programs you have installed (`unzip`, `7z`, `unrar`) and falls back to libarchive. This runs in the background and finishes even if you close the window.
 - Light and dark, following the system.
 - Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
 - Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
 - The list updates by itself when files in the open folder change.
-- New folder, rename, trash with restore and empty, right-click menu.
+- New folder, rename, trash with restore and empty, also the trash of other disks, right-click menu.
 - Search in the open folder and everything below it: just start typing. `file 2` is sorted before `file 10`.
 - English and Russian interface, chosen by the system language.
 
@@ -56,6 +58,7 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 |---|---|
 | `Ctrl+1` / `Ctrl+2` | list / tiles |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | copy / cut / paste |
+| `Ctrl+Shift+M` / `Ctrl+Shift+C` | move to / copy to |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
 | `Space` | preview pane |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | new tab / close / reopen |
@@ -66,7 +69,7 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 | `Ctrl+D` | bookmark this folder |
 | `Ctrl` with `+`, `-` or the wheel | tile size |
 | `Ctrl+A`, `Esc` | select all, select nothing |
-| `F2`, `Delete` | rename, move to trash (inside the trash: delete for good, after a question) |
+| `F2`, `Delete` | rename one or many, move to trash (inside the trash: delete for good, after a question) |
 | `Shift+Delete` | delete for good, after a question |
 | `Ctrl+Shift+N` | new folder |
 | `Ctrl+H`, `F5` | hidden files, refresh |
@@ -95,12 +98,14 @@ On a CPU without AVX2, put `BLOOD_CPU=generic` before the `blood` commands. The 
 
 Previews need `gdk-pixbuf-thumbnailer`, `ffmpeg` (video) and `evince-thumbnailer` (PDF). Without them you get icons.
 
+7z and rar need Python 3 and libarchive, which Ubuntu has already. With `7z` or `unrar` installed, those are used instead.
+
 Tests: `blood test fm app`.
 
 ## Not there yet
 
-- 7z and rar archives, and archives with a password.
-- Changing permissions: the properties only show them. The full comparison with Nautilus is in [docs/nautilus.ru.md](docs/nautilus.ru.md) (in Russian).
+- Archives with a password.
+- Some smaller things Nautilus has. The full comparison with Nautilus is in [docs/nautilus.ru.md](docs/nautilus.ru.md) (in Russian).
 - Wayland: the file clipboard and drag and drop work only on X11.
 - On a network drive, changes made from another computer show up only after `F5`.
 - The preview cache, `~/.cache/blood-fm`, is never cleaned up.
@@ -111,7 +116,7 @@ Tests: `blood test fm app`.
 
 - `fm/`: the core without a UI: reading folders, sorting, copying.
 - `app/`: the window.
-- `pkg/`: libraries from the Blood repository: `ui`, `image`, `abi`, `color`, `gpu` and `motion`. I added a file clipboard and drag and drop to `ui`; those places are marked `fm:`.
+- `pkg/`: libraries from the Blood repository: `ui`, `image`, `abi`, `color`, `gpu` and `motion`. I added a file clipboard, drag and drop, folder watching and a first picture of the window to `ui`; those places are marked `fm:`.
 
 ## License
 

@@ -197,12 +197,31 @@ priv fn save_marks(config: str, old: str, new: str) needs { std.sys.Fs } {
     if saved is .Ok(_) { let _ = try std.sys.Fs.rename("$file.new", file) }
 }
 
+/// The user's number, from `Uid:	1000	1000	1000	1000`.
+priv fn user_number() -> str needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").lines() {
+        if line.starts_with("Uid:") { return line[4..line.len()].trim().split("\t")[0].clone() }
+    }
+    ""
+}
+
+/// Says why the permissions couldn't be changed, or nothing. `chmod` also works on a file nobody may read.
+priv fn change_mode(path: str, mode: u64, lang: fm.Lang) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [fm.octal_text(mode), "--", path.clone()]
+    cmd.stderr = .Null
+    let ok = try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false }
+    if ok { "" } else { lang.say("Не удалось изменить права", "Couldn't change the permissions") }
+}
+
 /// The whole sidebar: standard folders, bookmarks, disks, and the trash.
-priv fn all_places(standard: Vec<Place>, marks: str, disks: Vec<fm.Disk>) -> Vec<Place> {
+priv fn all_places(standard: Vec<Place>, marks: str, disks: Vec<fm.Disk>, a: App) -> Vec<Place> needs { std.sys.Fs } {
     let out: Vec<Place> = []
     for p in standard { if p.kind != PlaceKind.Bin { out.push(p.clone()) } }
     for m in fm.parse_bookmarks(marks) { if !m.path.is_empty() { out.push(Place { name: m.name.clone(), path: m.path.clone(), kind: .Mark }) } }
     for d in disks { out.push(Place { name: d.name.clone(), path: d.mount.clone(), kind: if d.removable { .Stick } else { .Disk }, device: d.device.clone(), size: d.size, free: d.free }) }
+    let bins = disk_bin_places(out, a.uid, a.hist.current, a.lang)
+    out.append_cloned(bins)
     for p in standard { if p.kind == PlaceKind.Bin { out.push(p.clone()) } }
     move out
 }
@@ -260,7 +279,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     a.zoom = std.num.min(std.num.parse_u64((std.sys.Fs.read_text(std.path.join(settings, "zoom")) ?? "").trim()) ?? 2, TILES.len - 1)
     // Open until it is closed once: nobody looks for a preview they have never seen.
     a.peek = (std.sys.Fs.read_text(std.path.join(settings, "peek")) ?? "").trim() != "off"
-    a.places = all_places(standard, read_marks(config), disks)
+    a.uid = user_number()
+    a.places = all_places(standard, read_marks(config), disks, a)
     a.clock = std.sys.Clock.wall().ns
     a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
     use_view(mut a)
@@ -285,6 +305,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
         let title = a.lang.say("Файлы", "Files")
         let bounded = false
         let programs = Programs { all: [], order: [] }
+        let look = std.bytes.of_str(splash(a, 1180.0, 740.0))
+        let _ = ui.WindowHost.first_look(look.view_of())
         let code = ui.app.run(title, 1180.0, 740.0, move a, draw) { mut a, move msg, mut cmds =>
             if msg is .Paste && a.shared {
                 let files = parse_file_list(get_files())
@@ -313,7 +335,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
             let news = ui.WindowHost.system_changed()
             if (news & 1) != 0 || again {
                 disks = read_disks(a.lang)
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
                 a.side_scroll = std.num.min(a.side_scroll, a.side_most())
             }
             if (news & 2) != 0 { a.light = is_light() }
@@ -321,25 +343,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 let old = read_marks(config)
                 save_marks(config, old, fm.add_bookmark(old, path))
                 a.add_mark = .None
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
             }
             if a.drop_mark is .Some(path) {
                 let old = read_marks(config)
                 save_marks(config, old, fm.remove_bookmark(old, path))
                 a.drop_mark = .None
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
             }
             if a.move_mark is .Some(m) {
                 let old = read_marks(config)
                 save_marks(config, old, fm.move_bookmark(old, m.0, m.1))
                 a.move_mark = .None
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
             }
             if a.name_mark is .Some(m) {
                 let old = read_marks(config)
                 save_marks(config, old, fm.rename_bookmark(old, m.0, m.1))
                 a.name_mark = .None
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
             }
             if a.window is .Some(dir) {
                 if !new_window(dir) { a.status = a.lang.say("Не удалось открыть окно", "Couldn't open a window") }
@@ -380,7 +402,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                     continue
                 }
                 disks = read_disks(a.lang)
-                a.places = all_places(standard, read_marks(config), disks)
+                a.places = all_places(standard, read_marks(config), disks, a)
                 if !f.ok { a.status = fm.mount_problem(f.err, a.lang); continue }
                 if t.kind == TaskKind.Unmount { a.status = a.lang.say("Диск отключён, его можно вынуть", "Unmounted, safe to unplug"); continue }
                 a.status = ""
@@ -470,6 +492,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 .Stay => ()
                 .Files => cmds.focus(files_field())
                 .Prompt => cmds.focus(prompt_field())
+                .Batch => cmds.focus(batch_field())
                 _ => cmds.focus(bar_field())
             }
             a.focus = .Stay
@@ -486,17 +509,35 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 let step = fm.trashed_step(a.trash)
                 let ok = trash(a.trash)
                 a.trash = []
+                a.bins_stale = true
                 a.load()
                 a.status = if ok { a.lang.say("Перемещено в корзину", "Moved to trash") } else { a.lang.say("Не удалось переместить в корзину", "Couldn't move to trash") }
                 if ok { a.done.push(move step); a.offer = a.status.clone() }
             }
             if a.turn != Turn.None {
                 let j = fm.Job { lang: a.lang }
-                let r = if a.turn == Turn.Undo { a.done.undo(a.bin, mut j) } else { a.done.redo(a.bin, mut j) }
+                let r = if a.turn == Turn.Undo { a.done.undo(a.bins(), mut j) } else { a.done.redo(a.bins(), mut j) }
                 a.turn = .None
+                a.bins_stale = true
                 if !r.to_trash.is_empty() { let _ = trash(r.to_trash) }
                 a.reload()
                 a.status = if r.problem.is_empty() { r.text.clone() } else if r.text.is_empty() { r.problem.clone() } else { "${r.text}. ${r.problem}" }
+            }
+            if std.mem.replace(mut a.chmod, .None) is .Some((path, mode)) {
+                let problem = change_mode(path, mode, a.lang)
+                if std.mem.replace(mut a.props, .None) is .Some(p) {
+                    if (try fm.read_facts(path)) is .Ok(f) {
+                        // Windows disks accept any permissions and keep their own.
+                        if problem.is_empty() && f.mode != mode { problem = a.lang.say("Этот диск не хранит права", "This disk doesn't keep permissions") }
+                        p.facts = .Some(f)
+                    }
+                    p.problem = move problem
+                    a.props = .Some(move p)
+                }
+            }
+            if a.bins_stale {
+                a.bins_stale = false
+                a.places = all_places(standard, read_marks(config), disks, a)
             }
             if !a.wipe.is_empty() {
                 let args: Vec<str> = ["-rf", "--one-file-system", "--"]

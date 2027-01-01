@@ -8,6 +8,7 @@ pub struct Facts {
     /// Like `rwxr-xr-x` and `755`. Empty where the file system keeps no permissions.
     pub access: str
     pub octal: str
+    pub mode: u64
     /// Where a symbolic link leads, as written in it. Empty for anything else.
     pub target: str
 }
@@ -51,6 +52,7 @@ pub fn read_facts(path: str) -> Facts needs { std.sys.Fs } fails { std.sys.IoErr
     Facts {
         kind: st.kind, size: st.len, modified_ns: st.modified.ns
         access: if mode == 0 { "" } else { access_text(mode) }
+        mode: mode & 4095
         octal: if mode == 0 { "" } else { octal_text(mode) }
         target: if st.kind == std.sys.FileKind.Symlink { std.sys.Fs.read_link(path) ?? "" } else { "" }
     }

@@ -958,6 +958,7 @@ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
 
 #ifdef UI_LINUX_SHELL_UNITY
 #include "wayland_linux.c"
+#include "first_look.h"
 #include "x11_linux.c"
 #endif
 
@@ -2081,6 +2082,7 @@ static uint64_t present_scene(
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
+    if (us > 0 && s->kind == UI_SURFACE_XCB) first_look_end(s->xcb, s->xwin);
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }

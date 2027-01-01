@@ -1,0 +1,146 @@
+/// Renaming many files at once: what they will be called, and doing it so that either all of them get
+/// their new name or none does.
+namespace fm
+
+pub struct Renaming { pub from: str, pub to: str, pub stamp: Stamp = Stamp {} }
+
+@derive(Copy, Eq)
+pub enum NameRule { Replace, Pattern }
+
+/// Where a file name ends and its extension begins. `.bashrc` is all name.
+pub fn stem_end(name: str) -> u64 {
+    let at = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { at = i } }
+    if at > 4 && name[0..at].ends_with(".tar") { at -= 4 }
+    at
+}
+
+/// The new name of the `n`th file, counting from 1. `Replace` puts `b` for every `a` in the name.
+/// In a `Pattern` `*` is the old name and `#` the number, with a zero in front for each `#` too many.
+/// The extension always stays.
+priv fn new_name(name: str, is_dir: bool, rule: NameRule, a: str, b: str, n: u64) -> str {
+    let end = if is_dir { name.len() } else { stem_end(name) }
+    let stem = name[0..end].clone()
+    let ending = name[end..name.len()].clone()
+    if rule == NameRule.Replace { return if a.is_empty() { name.clone() } else { "${stem.replace(a, b)}$ending" } }
+    let out = ""
+    let at: u64 = 0
+    while at < a.len() {
+        let c = a.byte(at)
+        if c == '*' { out.push(stem); at += 1; continue }
+        if c == '#' {
+            let width: u64 = 0
+            while at < a.len() && a.byte(at) == '#' { width += 1; at += 1 }
+            let digits = "$n"
+            for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+            out.push(digits)
+            continue
+        }
+        let from = at
+        while at < a.len() && a.byte(at) != '*' && a.byte(at) != '#' { at += 1 }
+        out.push(a[from..at])
+    }
+    "${out.trim()}$ending"
+}
+
+pub fn new_names(names: Vec<str>, dirs: Vec<bool>, rule: NameRule, a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push(new_name(names[i], dirs[i], rule, a, b, i + 1)) }
+    move out
+}
+
+/// Which of the new names can't be used: not a name at all, or one that two files would share.
+pub fn bad_names(names: Vec<str>) -> Vec<bool> {
+    let count: Map<str, u64> = Map.new()
+    for n in names { let _ = count.insert(n.clone(), (count.lookup(n) ?? 0) + 1) }
+    let out: Vec<bool> = []
+    for n in names { out.push(n.is_empty() || n == "." || n == ".." || n.contains("/") || n.len() > 255 || (count.lookup(n) ?? 0) > 1) }
+    move out
+}
+
+/// One rename that has happened.
+priv struct Moved { from: str, to: str }
+
+priv fn step_to(from: str, to: str, mut log: Vec<Moved>, lang: Lang) -> str needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(to)? { return named(to, say_taken(lang)) }
+        std.sys.Fs.rename(from, to)?
+        log.push(Moved { from: from.clone(), to: to.clone() })
+        ""
+    } catch { std.sys.IoError { kind, .. } => named(from, explain(kind, lang)) }
+}
+
+/// Renames them all, also when they trade names with each other. Nothing is ever written over. If one
+/// fails, the others go back. Returns what went wrong, or empty text.
+pub fn rename_all(items: Vec<Renaming>, lang: Lang) -> str needs { std.sys.Fs } {
+    let log: Vec<Moved> = []
+    let problem = ""
+    let crossing = false
+    for it in items { if it.from != it.to && (std.sys.Fs.exists(it.to) ?? true) { crossing = true } }
+    let at: Vec<str> = []
+    for it in items { at.push(it.from.clone()) }
+    if crossing {
+        // Out of each other's way first. A name that belongs to none of them is still taken afterwards.
+        for i in 0..items.len() {
+            if items[i].from == items[i].to { continue }
+            let free = try free_path(std.path.parent(items[i].from) ?? "/", ".blood-fm-rename")
+            let .Ok(aside) = free else { problem = say_taken(lang); break }
+            problem = step_to(items[i].from, aside, mut log, lang)
+            if !problem.is_empty() { break }
+            at[i] = move aside
+        }
+    }
+    if problem.is_empty() {
+        for i in 0..items.len() {
+            if items[i].from == items[i].to { continue }
+            problem = step_to(at[i], items[i].to, mut log, lang)
+            if !problem.is_empty() { break }
+        }
+    }
+    if !problem.is_empty() {
+        for k in 0..log.len() {
+            let m: view Moved = log[log.len() - 1 - k]
+            let _ = try std.sys.Fs.rename(m.to, m.from)
+        }
+    }
+    move problem
+}
+
+/// `rename_all`, ready for undo. With a `folder` the files move into it, and it is made for them.
+pub fn rename_step(folder: str, move items: Vec<Renaming>, lang: Lang) -> (str, Option<Step>) needs { std.sys.Fs } {
+    if !folder.is_empty() {
+        try { std.sys.Fs.create_dir_mode(folder, 493)? } catch {
+            std.sys.IoError { kind, .. } => return (if kind is .Exists { say_taken(lang) } else { explain(kind, lang) }, .None)
+        }
+    }
+    let problem = rename_all(items, lang)
+    if !problem.is_empty() {
+        if !folder.is_empty() { let _ = try std.sys.Fs.remove(folder) }
+        return (move problem, .None)
+    }
+    for i in 0..items.len() { items[i].stamp = quick_stamp(items[i].to) }
+    ("", .Some(.Batch { folder: folder.clone(), items: move items }))
+}
+
+/// Gives the old names back, or with `again` the new ones once more.
+fn redo_batch(folder: str, items: Vec<Renaming>, again: bool, lang: Lang) -> Undone needs { std.sys.Fs } {
+    let turned: Vec<Renaming> = []
+    for it in items {
+        let now = if again { it.from.clone() } else { it.to.clone() }
+        let why = mismatch(now, quick_stamp(now), it.stamp, lang)
+        if !why.is_empty() { return Undone { problem: named(now, why) } }
+        turned.push(Renaming { from: now.clone(), to: if again { it.to.clone() } else { it.from.clone() }, stamp: it.stamp })
+    }
+    if again {
+        let (problem, step) = rename_step(folder, move turned, lang)
+        if !problem.is_empty() { return Undone { problem: move problem } }
+        return Undone { text: lang.say("Снова сделано: ${items.len()}", "Done again: ${items.len()}"), step: move step }
+    }
+    let problem = rename_all(turned, lang)
+    if !problem.is_empty() { return Undone { problem: move problem } }
+    // Only an empty folder goes away: something else may have been put there since.
+    if !folder.is_empty() { let _ = try std.sys.Fs.remove(folder) }
+    let back: Vec<Renaming> = []
+    for it in items { back.push(Renaming { from: it.from.clone(), to: it.to.clone(), stamp: quick_stamp(it.from) }) }
+    Undone { text: if folder.is_empty() { lang.say("Прежние имена возвращены: ${items.len()}", "Old names are back: ${items.len()}") } else { lang.say("Файлы возвращены из папки: ${items.len()}", "Files moved back out: ${items.len()}") }, step: .Some(.Batch { folder: folder.clone(), items: move back }) }
+}

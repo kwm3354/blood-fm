@@ -9,7 +9,35 @@ priv fn beside(bin: str, name: str) -> str {
 
 pub fn trash_note(bin: str, name: str) -> str { std.path.join(beside(bin, "info"), "${name}.trashinfo") }
 
-/// Where a note says its file came from. Only the home trash is read, so the path must be absolute.
+/// Where the note about a file in `bin` says it came from. A disk's own trash writes the path from the top
+/// of the disk. The disk may be somebody else's, so a path that leads off it is no answer.
+pub fn origin_in(bin: str, note: str) -> Option<str> {
+    let .Some(top) = disk_of_bin(bin) else { return trash_origin(note) }
+    for raw in note.lines() {
+        let line = raw.trim()
+        if !line.starts_with("Path=") { continue }
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, line[5..line.len()])
+        for part in path.split("/") { if part == ".." { return .None } }
+        if path.is_empty() { return .None }
+        if path.starts_with("/") { return if path.starts_with(if top == "/" { "/" } else { "$top/" }) { .Some(move path) } else { .None } }
+        return .Some(std.path.join(top, path))
+    }
+    .None
+}
+
+/// Where the trash of a disk mounted at `top` may be, for the user with this number.
+pub fn disk_bins(top: str, uid: str) -> Vec<str> { [std.path.join(top, ".Trash-$uid/files"), std.path.join(top, ".Trash/$uid/files")] }
+
+/// The top folder of the disk whose own trash `bin` is, or nothing for the home trash.
+pub fn disk_of_bin(bin: str) -> Option<str> {
+    let up = std.path.parent(bin) ?? ""
+    if (std.path.file_name(up) ?? "").starts_with(".Trash-") { return .Some(std.path.parent(up) ?? "/") }
+    let above = std.path.parent(up) ?? ""
+    if (std.path.file_name(above) ?? "") == ".Trash" { .Some(std.path.parent(above) ?? "/") } else { .None }
+}
+
+/// The same for the home trash, where the path must be absolute.
 pub fn trash_origin(note: str) -> Option<str> {
     for raw in note.lines() {
         let line = raw.trim()
@@ -28,7 +56,7 @@ pub struct Restored { pub path: str, pub problem: str }
 /// Puts one file back where it was, never replacing what is there now.
 pub fn restore(bin: str, name: str, lang: Lang) -> Restored needs { std.sys.Fs } {
     let note = trash_note(bin, name)
-    let .Some(to) = trash_origin(std.sys.Fs.read_text(note) ?? "") else {
+    let .Some(to) = origin_in(bin, std.sys.Fs.read_text(note) ?? "") else {
         return Restored { path: "", problem: lang.say("неизвестно, где лежал файл", "its old folder is unknown") }
     }
     let problem = try {

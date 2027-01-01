@@ -430,12 +430,14 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
             }
         }
         pointer_layer(a, k, mut v)
-        if a.menu is .None && a.prompt is .None && a.confirm is .None && a.ask is .None && a.chooser is .None && a.props is .None { tool_hint(a, k, mut v) }
+        if a.menu is .None && a.prompt is .None && a.confirm is .None && a.ask is .None && a.chooser is .None && a.props is .None && a.picker is .None && a.batch is .None { tool_hint(a, k, mut v) }
         // The prompt keeps the keyboard to itself, so Ctrl+C there copies text.
         if a.prompt is .Some(p) { name_prompt(p, a.edit, k, a.lang, mut v) }
         else if a.confirm is .Some(c) { erase_prompt(c, k, a.lang, mut v) }
         else if a.chooser is .Some(c) { chooser(a, c, k, mut v) }
         else if a.props is .Some(p) { props_card(a, p, k, mut v) }
+        else if a.picker is .Some(p) { picker_card(a, p, k, mut v) }
+        else if a.batch is .Some(b) { batch_card(a, b, k, mut v) }
         else if a.ask is .Some(q) { clash_prompt(a, q, k, mut v) }
         else if a.menu is .Some(m) { context_menu(a, k, m, mut v) }
         else { shortcuts(a, mut v) }

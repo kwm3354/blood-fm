@@ -2,7 +2,7 @@
 namespace fm.app
 
 @derive(Copy, Eq)
-pub enum PlaceKind { Home, Desktop, Downloads, Documents, Pictures, Videos, Music, Mark, Disk, Stick, Bin }
+pub enum PlaceKind { Home, Desktop, Downloads, Documents, Pictures, Videos, Music, Mark, Disk, Stick, DiskBin, Bin }
 
 @derive(Eq)
 pub struct Place {
@@ -43,6 +43,22 @@ pub fn load_places(home: str, bin: str, lang: fm.Lang) -> Vec<Place> needs { std
     move out
 }
 
+/// The trash of each mounted disk that has one with something in it, or that is open right now.
+priv fn disk_bin_places(disks: Vec<Place>, uid: str, here: str, lang: fm.Lang) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = []
+    if uid.is_empty() { return move out }
+    for d in disks {
+        // What is deleted on the system disk goes to the home trash.
+        if d.path.is_empty() || d.path == "/" { continue }
+        for bin in fm.disk_bins(d.path, uid) {
+            let listed = try std.sys.Fs.list(bin)
+            let full = if listed is .Ok(items) { !items.is_empty() } else { false }
+            if full || bin == here { out.push(Place { name: lang.say("Корзина: ${d.name}", "Trash: ${d.name}"), path: bin.clone(), kind: .DiskBin }) }
+        }
+    }
+    move out
+}
+
 /// Each step from the root (or home, or the trash) to `path`. Only the last `most` are kept.
 pub fn crumbs(path: str, home: str, bin: str, most: u64, lang: fm.Lang) -> Vec<Place> {
     let out: Vec<Place> = []
@@ -52,7 +68,7 @@ pub fn crumbs(path: str, home: str, bin: str, most: u64, lang: fm.Lang) -> Vec<P
             out.push(Place { name: lang.say("Домашняя папка", "Home"), path: at.clone() })
             break
         }
-        if at == bin {
+        if at == bin || fm.disk_of_bin(at) is .Some(_) {
             out.push(Place { name: lang.say("Корзина", "Trash"), path: at.clone() })
             break
         }

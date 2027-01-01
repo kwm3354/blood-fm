@@ -22,6 +22,8 @@ pub enum Step {
     Renamed { from: str, to: str, stamp: Stamp }
     MadeFolder { path: str }
     Trashed { items: Vec<Thrown> }
+    /// Many renamed at once, or moved into the new `folder`.
+    Batch { folder: str, items: Vec<Renaming> }
 }
 
 /// `text` says what was done and `problem` what wasn't; after a partial success both are there.
@@ -257,50 +259,56 @@ priv fn redo_move(made: Vec<Made>, mut j: Job) -> Undone needs { std.sys.Fs, std
 }
 
 /// A note in the trash: the file's name there, where it came from and when.
-priv struct Note { name: str, origin: str, date: str }
+priv struct Note { bin: str, name: str, origin: str, date: str }
 
-priv fn read_notes(bin: str) -> Vec<Note> needs { std.sys.Fs } {
+priv fn read_notes(bins: Vec<str>) -> Vec<Note> needs { std.sys.Fs } {
     let out: Vec<Note> = []
-    let info = beside(bin, "info")
-    let listed = try std.sys.Fs.list(info)
-    let .Ok(items) = listed else { return move out }
-    for item in items {
-        if !item.name.ends_with(".trashinfo") { continue }
-        let text = std.sys.Fs.read_text(std.path.join(info, item.name)) ?? ""
-        let .Some(origin) = trash_origin(text) else { continue }
-        let date = ""
-        for line in text.lines() { if line.starts_with("DeletionDate=") { date = line.trim() } }
-        out.push(Note { name: item.name[0..item.name.len() - 10].clone(), origin: move origin, date: move date })
-    }
+    for bin in bins { add_notes(bin, mut out) }
     move out
 }
 
-/// The name in the trash of the very file that was at `path`, the latest if there are several.
-priv fn find_thrown(notes: Vec<Note>, bin: str, path: str, then: Stamp, whole: bool) -> Option<str> needs { std.sys.Fs } {
+priv fn add_notes(bin: str, mut out: Vec<Note>) needs { std.sys.Fs } {
+    let info = beside(bin, "info")
+    let listed = try std.sys.Fs.list(info)
+    let .Ok(items) = listed else { return }
+    for item in items {
+        if !item.name.ends_with(".trashinfo") { continue }
+        let text = std.sys.Fs.read_text(std.path.join(info, item.name)) ?? ""
+        let .Some(origin) = origin_in(bin, text) else { continue }
+        let date = ""
+        for line in text.lines() { if line.starts_with("DeletionDate=") { date = line.trim() } }
+        out.push(Note { bin: bin.clone(), name: item.name[0..item.name.len() - 10].clone(), origin: move origin, date: move date })
+    }
+}
+
+/// The trash and the name in it of the very file that was at `path`, the latest if there are several.
+priv fn find_thrown(notes: Vec<Note>, path: str, then: Stamp, whole: bool) -> Option<(str, str)> needs { std.sys.Fs } {
+    let bin = ""
     let name = ""
     let date = ""
     for n in notes {
         if n.origin != path || (!name.is_empty() && n.date < date) { continue }
-        let at = std.path.join(bin, n.name)
+        let at = std.path.join(n.bin, n.name)
         if !is_same(if whole { stamp_of(at) } else { quick_stamp(at) }, then) { continue }
+        bin = n.bin.clone()
         name = n.name.clone()
         date = n.date.clone()
     }
-    if name.is_empty() { .None } else { .Some(move name) }
+    if name.is_empty() { .None } else { .Some((move bin, move name)) }
 }
 
 /// Takes one file out of the trash. Returns what went wrong, or empty text.
-priv fn untrash(notes: Vec<Note>, bin: str, path: str, then: Stamp, whole: bool, lang: Lang) -> str needs { std.sys.Fs } {
-    let .Some(name) = find_thrown(notes, bin, path, then, whole) else { return lang.say("в корзине его нет", "it isn't in the trash") }
+priv fn untrash(notes: Vec<Note>, path: str, then: Stamp, whole: bool, lang: Lang) -> str needs { std.sys.Fs } {
+    let .Some((bin, name)) = find_thrown(notes, path, then, whole) else { return lang.say("в корзине его нет", "it isn't in the trash") }
     restore(bin, name, lang).problem
 }
 
-priv fn undo_trash(items: Vec<Thrown>, bin: str, lang: Lang) -> Undone needs { std.sys.Fs } {
+priv fn undo_trash(items: Vec<Thrown>, bins: Vec<str>, lang: Lang) -> Undone needs { std.sys.Fs } {
     let out = Undone {}
     let done: Vec<Thrown> = []
-    let notes = read_notes(bin)
+    let notes = read_notes(bins)
     for t in items {
-        let why = untrash(notes, bin, t.path, t.stamp, false, lang)
+        let why = untrash(notes, t.path, t.stamp, false, lang)
         if why.is_empty() { done.push(t.clone()) } else { out.problem = named(t.path, why) }
     }
     if done.is_empty() { return move out }
@@ -328,12 +336,12 @@ priv fn redo_trash(items: Vec<Thrown>, lang: Lang) -> Undone needs { std.sys.Fs 
 }
 
 /// The copies are in the trash since the undo, so they come back from there.
-priv fn redo_copy(made: Vec<Made>, bin: str, lang: Lang) -> Undone needs { std.sys.Fs } {
+priv fn redo_copy(made: Vec<Made>, bins: Vec<str>, lang: Lang) -> Undone needs { std.sys.Fs } {
     let out = Undone {}
     let done: Vec<Made> = []
-    let notes = read_notes(bin)
+    let notes = read_notes(bins)
     for m in made {
-        let why = untrash(notes, bin, m.to, m.stamp, true, lang)
+        let why = untrash(notes, m.to, m.stamp, true, lang)
         if why.is_empty() { done.push(m.clone()) } else { out.problem = named(m.to, why) }
     }
     if done.is_empty() { return move out }
@@ -369,24 +377,26 @@ priv fn redo_folder(path: str, step: Step, lang: Lang) -> Undone needs { std.sys
     Undone { text: lang.say("Папка создана снова", "The folder is created again"), step: .Some(step.clone()) }
 }
 
-/// Takes `step` back. `bin` is the trash folder with the files in it. Moving back to another disk
+/// Takes `step` back. `bins` are the trash folders with the files in them. Moving back to another disk
 /// copies, and then `j` shows the progress and can cancel; `Job { lang }` will do otherwise.
-pub fn undo(step: Step, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+pub fn undo(step: Step, bins: Vec<str>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
     match step {
         .Pasted { moved, made } => if moved { undo_move(made, mut j) } else { undo_copy(made, j.lang) }
         .Renamed { from, to, stamp } => rename_again(to, from, stamp, step, mut j)
         .MadeFolder { path } => undo_folder(path, step, j.lang)
-        .Trashed { items } => undo_trash(items, bin, j.lang)
+        .Trashed { items } => undo_trash(items, bins, j.lang)
+        .Batch { folder, items } => redo_batch(folder, items, false, j.lang)
     }
 }
 
 /// Does again what `undo` took back; `step` is the one `undo` returned.
-pub fn redo(step: Step, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+pub fn redo(step: Step, bins: Vec<str>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
     match step {
-        .Pasted { moved, made } => if moved { redo_move(made, mut j) } else { redo_copy(made, bin, j.lang) }
+        .Pasted { moved, made } => if moved { redo_move(made, mut j) } else { redo_copy(made, bins, j.lang) }
         .Renamed { from, to, stamp } => rename_again(from, to, stamp, step, mut j)
         .MadeFolder { path } => redo_folder(path, step, j.lang)
         .Trashed { items } => redo_trash(items, j.lang)
+        .Batch { folder, items } => redo_batch(folder, items, true, j.lang)
     }
 }
 
@@ -412,16 +422,16 @@ pub fn UndoStack.push(mut s: UndoStack, move step: Step) {
     if s.past.len() > MOST_STEPS { s.past = s.past.slice(1, s.past.len()) }
 }
 
-pub fn UndoStack.undo(mut s: UndoStack, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+pub fn UndoStack.undo(mut s: UndoStack, bins: Vec<str>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(step) = try s.past.pop() else { return Undone { problem: j.lang.say("Отменять нечего", "Nothing to undo") } }
-    let out = undo(step, bin, mut j)
+    let out = undo(step, bins, mut j)
     if out.step is .Some(done) { s.future.push(done.clone()) }
     move out
 }
 
-pub fn UndoStack.redo(mut s: UndoStack, bin: str, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
+pub fn UndoStack.redo(mut s: UndoStack, bins: Vec<str>, mut j: Job) -> Undone needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(step) = try s.future.pop() else { return Undone { problem: j.lang.say("Повторять нечего", "Nothing to redo") } }
-    let out = redo(step, bin, mut j)
+    let out = redo(step, bins, mut j)
     if out.step is .Some(done) { s.past.push(done.clone()) }
     move out
 }

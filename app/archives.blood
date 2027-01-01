@@ -2,8 +2,8 @@
 /// closed, and leaves the result for the window in the same folder as `tasks.blood` does.
 namespace fm.app
 
-/// Runs one program of `fm.Run` and says why it failed, or nothing.
-priv fn run_tool_of(run: fm.Run, lang: fm.Lang) -> str needs { std.sys.Process } {
+/// Says why it failed, or nothing, and whether another program may do better.
+priv fn run_tool_of(run: fm.Run, lang: fm.Lang) -> (str, bool) needs { std.sys.Process } {
     let cmd = std.sys.command(run.program)
     cmd.args = run.args.clone()
     if !run.out_path.is_empty() {
@@ -15,18 +15,38 @@ priv fn run_tool_of(run: fm.Run, lang: fm.Lang) -> str needs { std.sys.Process }
     cmd.stdout = .Null
     cmd.stderr = .Capture
     let ran = try std.sys.run_bytes(cmd, 4_000_000)
-    let .Ok(r) = ran else { return fm.explain_run(run.tool, 127, "", lang) }
+    let .Ok(r) = ran else { return (fm.explain_run(run.tool, 127, "", lang), true) }
     let code: u64 = if r.status is .Code(c) { c.to_u64() } else { 255 }
-    fm.explain_run(run.tool, code, std.text.from_utf8_lossy(r.stderr), lang)
+    let said = std.text.from_utf8_lossy(r.stderr)
+    (fm.explain_run(run.tool, code, said, lang), fm.worth_another(said))
+}
+
+/// Tries one program after another until one does it. The first one's reason counts, as the best of them,
+/// unless a later one knows better: that a password is needed, for example.
+priv fn run_any(ways: Vec<fm.Run>, staging: str, lang: fm.Lang) -> str needs { std.sys.Fs, std.sys.Process } {
+    let problem = ""
+    for i in 0..ways.len() {
+        if i > 0 {
+            // What the one before left behind must not mix with what comes now.
+            let _ = try std.sys.Fs.remove_tree(staging)
+            if (try std.sys.Fs.create_dir_mode(staging, 511)) is .Err(_) { break }
+        }
+        let (why, again) = run_tool_of(ways[i], lang)
+        if why.is_empty() { return "" }
+        if !again { return move why }
+        if problem.is_empty() { problem = move why }
+    }
+    if ways.is_empty() { lang.say("не установлена программа для таких архивов", "no program for such archives is installed") } else { problem }
 }
 
 /// `--unpack DIR ARCHIVE` and `--pack DIR FORMAT FOLDER NAME...`.
-priv fn archive_work(args: Vec<str>, lang: fm.Lang) -> u8 needs { std.sys.Fs, std.sys.Process } {
+priv fn archive_work(args: Vec<str>, lang: fm.Lang) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let dir = args[1].clone()
     let packing = args[0] == "--pack"
     let _ = try std.sys.write_text(std.path.join(dir, "pid"), "${std.sys.Process.pid()}")
-    let format: fm.PackFormat = if packing && args[2] == ".tar.xz" { .TarXz } else { .Zip }
+    let format: fm.PackFormat = if !packing { .Zip } else if args[2] == ".tar.xz" { .TarXz } else if args[2] == ".7z" { .SevenZip } else { .Zip }
     let folder = if packing { args[3].clone() } else { std.path.parent(args[2]) ?? "/" }
+    let has = fm.installed_tools(std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
     let problem = ""
     let staging = ""
     let made = fm.Finished {}
@@ -37,13 +57,20 @@ priv fn archive_work(args: Vec<str>, lang: fm.Lang) -> u8 needs { std.sys.Fs, st
             let names: Vec<str> = []
             for i in 4..args.len() { names.push(args[i].clone()) }
             let only_dir = names.len() == 1 && (try { std.sys.Fs.stat(std.path.join(folder, names[0]))?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false })
-            problem = run_tool_of(fm.pack_run(folder, names, staging, format), lang)
+            problem = run_any(fm.pack_ways(folder, names, staging, format, has), staging, lang)
             if problem.is_empty() { made = fm.finish_pack(staging, fm.pack_name(folder, names, only_dir, format), format, lang) }
         } else {
             let facts = fm.zip_facts(args[2])
             if facts.locked { problem = lang.say("архив защищён паролем", "the archive needs a password") }
-            else if fm.unpack_run(args[2], staging, facts) is .Some(run) { problem = run_tool_of(run, lang) }
-            else { problem = lang.say("такие архивы пока не поддерживаются", "archives of this kind aren't supported yet") }
+            else if !(std.sys.Fs.exists(args[2]) ?? true) { problem = lang.say("нет первой части архива", "the first part of the archive is missing") }
+            else {
+                problem = run_any(fm.unpack_ways(args[2], staging, facts, has), staging, lang)
+                // Only its own program knows all of rar.
+                let bare = !has.contains("unrar") && !has.contains("unrar-nonfree")
+                if bare && fm.archive_kind(short_name(args[2])) == .Some(fm.ArchiveKind.Rar) && problem == lang.say("архив повреждён или скачан не полностью", "the archive is damaged or incomplete") {
+                    problem = lang.say("архив повреждён, или для него нужна программа unrar", "the archive is damaged, or it needs the program unrar")
+                }
+            }
             if problem.is_empty() { made = fm.finish_unpack(staging, args[2], lang) }
         }
         if problem.is_empty() { problem = made.problem.clone() }

@@ -1,0 +1,64 @@
+/// What the window shows for the moment before the GPU is ready: its own outline, with bars for text.
+namespace fm.app
+
+priv fn bar_of(mut out: str, x: f32, y: f32, w: f32, h: f32, color: str) {
+    out.push("${x.to_i64()} ${y.to_i64()} ${w.to_i64()} ${h.to_i64()} $color\n")
+}
+
+/// How wide a bar stands for `name`.
+priv fn bar_w(name: str, most: f32) -> f32 { std.num.min(std.text.char_count(name).to_f32() * 6.5, most) }
+
+/// For `ui.WindowHost.first_look`: a rectangle a line, the first one being the whole window.
+pub fn splash(a: App, w: f32, h: f32) -> str {
+    let (ground, line, fill) = if a.light { ("f7f9f7", "dde3df", "e7ebe8") } else { ("1a1f1e", "2b3130", "272d2b") }
+    let out = ""
+    bar_of(mut out, 0.0, 0.0, w, h, ground)
+    bar_of(mut out, SIDE_W - 1.0, 0.0, 1.0, h, line)
+    for r in side_rows(a.places) {
+        if r.place is .Some(i) && r.y + r.h < h - PLACE_H - 20.0 {
+            bar_of(mut out, 18.0, SIDE_TOP + r.y + r.h / 2.0 - 8.0, 16.0, 16.0, fill)
+            bar_of(mut out, 45.0, SIDE_TOP + r.y + r.h / 2.0 - 5.0, bar_w(a.places[i].name, 130.0), 10.0, fill)
+        }
+    }
+    bar_of(mut out, 18.0, h - 26.0 - 8.0, 16.0, 16.0, fill)
+    bar_of(mut out, 45.0, h - 26.0 - 5.0, 48.0, 10.0, fill)
+    let pane = if a.peek { PANE_W } else { 0.0 }
+    if a.peek { bar_of(mut out, w - PANE_W, BAR_H, 1.0, h - BAR_H, line) }
+    // The path.
+    bar_of(mut out, SIDE_W + 130.0, 9.0, w - SIDE_W - 130.0 - 204.0, 34.0, if a.light { "ebefec" } else { "141817" })
+    bar_of(mut out, SIDE_W, h - FOOT_H, w - SIDE_W - pane, 1.0, line)
+    let l = a.lay()
+    let y0 = a.top()
+    let end = h - FOOT_H
+    for i in 0..a.rows.len() {
+        let name: view str = a.entries[a.rows[i]].name
+        if a.grid {
+            let x = SIDE_W + LIST_PAD + (i % l.cols).to_f32() * l.cell_w
+            let y = y0 + (i / l.cols).to_f32() * l.line_h
+            if y + l.line_h > end { break }
+            let pic = l.line_h - 56.0
+            bar_of(mut out, x + l.cell_w * 0.2, y + 12.0, l.cell_w * 0.6, pic, fill)
+            let text = bar_w(name, l.cell_w - 40.0)
+            bar_of(mut out, x + (l.cell_w - text) / 2.0, y + pic + 24.0, text, 10.0, fill)
+        } else {
+            let y = y0 + a.y_of(i)
+            if y + ROW_H > end { break }
+            bar_of(mut out, SIDE_W + 22.0, y + 7.0, 24.0, 18.0, fill)
+            bar_of(mut out, SIDE_W + 62.0, y + 11.0, bar_w(name, w - SIDE_W - pane - 330.0), 10.0, fill)
+        }
+    }
+    move out
+}
+
+test "the first picture has a bar for every file that fits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        for i in 0..40 { std.sys.write_text("/s/f$i", "")? }
+        let a = App.new("/s")
+        a.area = a.area_in(ui.Size { w: 1180.0, h: 740.0 })
+        a.load()
+        let lines = splash(a, 1180.0, 740.0).lines()
+        assert lines[0] == "0 0 1180 740 1a1f1e" && lines.len() > 40 && lines.len() < 80
+        for l in lines { assert l.split(" ").len() == 5 && !l.contains("-") && !l.contains(".") }
+    }
+}

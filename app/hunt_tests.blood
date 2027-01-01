@@ -69,15 +69,15 @@ test "properties add up everything inside" {
     assert spaced(1234567) == "1 234 567" && spaced(12) == "12" && spaced(123) == "123"
 }
 
-test "only archives this program can open are unpacked" {
+test "only archives are unpacked, and a split one once" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
-        for n in ["a.zip", "b.7z", "c.txt"] { std.sys.write_text("/h/$n", "x")? }
+        for n in ["a.zip", "b.part1.rar", "b.part2.rar", "c.txt"] { std.sys.write_text("/h/$n", "x")? }
         let a = App.new("/h")
         a.load()
         update(mut a, .SelectAll)
         update(mut a, .Unpack)
-        assert a.squeeze.len() == 1 && a.squeeze[0].names[0] == "/h/a.zip" && a.status.contains("7Z")
+        assert a.squeeze.len() == 2 && a.squeeze[0].names[0] == "/h/a.zip" && a.squeeze[1].names[0] == "/h/b.part1.rar"
     }
 }
 

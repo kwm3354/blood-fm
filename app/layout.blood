@@ -134,7 +134,7 @@ pub struct SideRow { pub y: f32, pub h: f32, pub place: Option<u64>, pub section
 
 /// 0 is the standard folders, 1 bookmarks, 2 disks, 3 the trash, which stays at the bottom.
 pub fn Place.section(p: Place) -> u8 {
-    match p.kind { .Mark => 1, .Disk => 2, .Stick => 2, .Bin => 3, _ => 0 }
+    match p.kind { .Mark => 1, .Disk => 2, .Stick => 2, .DiskBin => 2, .Bin => 3, _ => 0 }
 }
 
 priv fn side_rows(places: Vec<Place>) -> Vec<SideRow> {

@@ -306,7 +306,7 @@ test "a move to another disk replaces, and can be undone back across" {
         put("/out/d/gone", "gone")?
         assert paste(ready(["/usb/f", "/usb/d"], true, .Replace, false))?.items == 2
         assert has("/out/f", "new") && ls("/out/d")? == "in" && ls("/usb")? == "" && ls("/out")? == "d,f"
-        let back = undo(recorded(), "/t/files", mut en())
+        let back = undo(recorded(), ["/t/files"], mut en())
         assert has("/usb/f", "new") && has("/usb/d/in", "in") && ls("/out")? == ""
         assert back.problem.contains("can't be brought back: 2")
     }
@@ -385,14 +385,14 @@ test "undoing a copy names the copies for the trash, and redoing brings them bac
         let _ = paste(ready(["/a/f", "/a/d"], false, .KeepBoth, false))?
         let s = UndoStack.new()
         s.push(recorded())
-        let r = s.undo("/t/files", mut en())
+        let r = s.undo(["/t/files"], mut en())
         assert r.problem.is_empty() && std.text.join(r.to_trash, "|") == "/out/f (2)|/out/d"
         // Nothing is gone until the window does it.
         assert has("/out/f (2)", "f") && has("/out/d/in", "in")
         throw_all(r.to_trash)?
-        let again = s.redo("/t/files", mut en())
+        let again = s.redo(["/t/files"], mut en())
         assert again.problem.is_empty() && has("/out/f (2)", "f") && has("/out/d/in", "in") && has("/out/f", "old")
-        assert s.undo("/t/files", mut en()).to_trash.len() == 2
+        assert s.undo(["/t/files"], mut en()).to_trash.len() == 2
     }
 }
 
@@ -405,7 +405,7 @@ test "a copy that was changed since stays" {
         std.sys.Fs.set_times("/out/time", .Omit, .At { value: std.time.Timestamp { ns: 5 } })?
         std.sys.Fs.remove("/out/gone")?
         put("/out/d/deep/added", "my work")?
-        let r = undo(recorded(), "/t/files", mut en())
+        let r = undo(recorded(), ["/t/files"], mut en())
         assert r.to_trash.len() == 1 && r.to_trash[0] == "/out/same" && r.problem.contains("changed")
     }
 }
@@ -415,7 +415,7 @@ test "undoing a copy that replaced a file leaves the new one and says so" {
         put("/a/f", "new")?
         put("/out/f", "old")?
         let _ = paste(ready(["/a/f"], false, .Replace, false))?
-        let r = undo(recorded(), "/t/files", mut en())
+        let r = undo(recorded(), ["/t/files"], mut en())
         assert r.to_trash.is_empty() && r.text.is_empty() && r.step is .None && r.problem.contains("can't be brought back")
         assert has("/out/f", "new")
     }
@@ -428,7 +428,7 @@ test "undoing a merged copy takes only what the merge brought" {
         put("/out/d/same", "old")?
         put("/out/d/mine", "mine")?
         let _ = paste(ready(["/a/d"], false, .Skip, true))?
-        let r = undo(recorded(), "/t/files", mut en())
+        let r = undo(recorded(), ["/t/files"], mut en())
         assert r.to_trash.len() == 1 && r.to_trash[0] == "/out/d/extra" && r.problem.is_empty()
     }
 }
@@ -439,7 +439,7 @@ test "the part of a folder copied before a cancel can be undone" {
         put("/a/d/1", "one")?
         put("/a/d/2", "CANCEL")?
         assert paste(ready(["/a/d"], false, .KeepBoth, false))?.phase == Phase.Canceled
-        let r = undo(recorded(), "/t/files", mut en())
+        let r = undo(recorded(), ["/t/files"], mut en())
         assert has("/out/d/1", "one") && r.to_trash.len() == 1 && r.to_trash[0] == "/out/d"
     }
 }
@@ -457,11 +457,11 @@ test "a move goes back and forth, through a merge too" {
         let s = UndoStack.new()
         s.push(recorded())
         for _ in 0..2 {
-            let back = s.undo("/t/files", mut en())
+            let back = s.undo(["/t/files"], mut en())
             assert back.problem.is_empty() && !back.text.is_empty()
             assert has("/a/f", "f") && has("/a/d/sub/deep/in", "in") && has("/a/d/same", "new")
             assert has("/out/f", "old f") && has("/out/d/same", "old") && ls("/out/d/sub")? == "mine" && ls("/out/d")? == "same,sub"
-            let again = s.redo("/t/files", mut en())
+            let again = s.redo(["/t/files"], mut en())
             assert again.problem.is_empty() && !again.text.is_empty()
             assert ls("/a")? == "" && has("/out/f (2)", "f") && has("/out/d/sub/deep/in", "in") && has("/out/d/same (2)", "new")
         }
@@ -476,12 +476,12 @@ test "undoing a move never overwrites what took the old place" {
         put("/a/f", "someone else's")?
         let s = UndoStack.new()
         s.push(recorded())
-        let r = s.undo("/t/files", mut en())
+        let r = s.undo(["/t/files"], mut en())
         assert has("/a/f", "someone else's") && has("/out/f", "f") && has("/a/g", "g")
         assert r.problem.contains("f: the name is taken") && !r.text.is_empty()
         // Only what went back is moved again, and not onto a newcomer.
         put("/out/g", "newcomer")?
-        let again = s.redo("/t/files", mut en())
+        let again = s.redo(["/t/files"], mut en())
         assert again.text.is_empty() && has("/out/g", "newcomer") && has("/a/g", "g") && has("/out/f", "f")
     }
 }
@@ -491,14 +491,14 @@ test "a rename goes back and forth unless the name is taken or the file changed"
         put("/d/new", "1")?
         let s = UndoStack.new()
         s.push(renamed_step("/d/old", "/d/new"))
-        assert s.undo("", mut en()).problem.is_empty() && has("/d/old", "1") && !here("/d/new")
-        assert s.redo("", mut en()).problem.is_empty() && has("/d/new", "1") && !here("/d/old")
+        assert s.undo([], mut en()).problem.is_empty() && has("/d/old", "1") && !here("/d/new")
+        assert s.redo([], mut en()).problem.is_empty() && has("/d/new", "1") && !here("/d/old")
         let step = renamed_step("/d/old", "/d/new")
         put("/d/old", "other")?
-        assert undo(step, "", mut en()).problem.contains("taken") && has("/d/old", "other") && has("/d/new", "1")
+        assert undo(step, [], mut en()).problem.contains("taken") && has("/d/old", "other") && has("/d/new", "1")
         std.sys.Fs.remove("/d/old")?
         put("/d/new", "12")?
-        assert undo(step, "", mut en()).problem.contains("changed") && has("/d/new", "12")
+        assert undo(step, [], mut en()).problem.contains("changed") && has("/d/new", "12")
     }
 }
 
@@ -507,14 +507,14 @@ test "a created folder is taken back only while it is empty" {
         std.sys.Fs.make_dir_all("/d/new")?
         let step = Step.MadeFolder { path: "/d/new" }
         put("/d/new/f", "work")?
-        assert undo(step, "", mut en()).problem.contains("isn't empty") && has("/d/new/f", "work")
+        assert undo(step, [], mut en()).problem.contains("isn't empty") && has("/d/new/f", "work")
         std.sys.Fs.remove("/d/new/f")?
-        assert undo(step, "", mut en()).problem.is_empty() && !here("/d/new")
+        assert undo(step, [], mut en()).problem.is_empty() && !here("/d/new")
         // A file that has taken the name is not a folder to remove.
         put("/d/new", "file")?
-        assert !undo(step, "", mut en()).problem.is_empty() && !redo(step, "", mut en()).problem.is_empty() && has("/d/new", "file")
+        assert !undo(step, [], mut en()).problem.is_empty() && !redo(step, [], mut en()).problem.is_empty() && has("/d/new", "file")
         std.sys.Fs.remove("/d/new")?
-        assert redo(step, "", mut en()).problem.is_empty() && here("/d/new")
+        assert redo(step, [], mut en()).problem.is_empty() && here("/d/new")
     }
 }
 
@@ -528,9 +528,9 @@ test "trashed files come back from the trash, each to its own place" {
         s.push(trashed_step(["/d/f", "/d/dir"]))
         throw("/d/f", "f.2", "2027-01-01T10:00:00")?
         throw("/d/dir", "dir", "2027-01-01T10:00:00")?
-        let r = s.undo("/t/files", mut en())
+        let r = s.undo(["/t/files"], mut en())
         assert r.problem.is_empty() && has("/d/f", "now") && has("/d/dir/in\n%", "in") && has("/t/files/f", "older")
-        let again = s.redo("/t/files", mut en())
+        let again = s.redo(["/t/files"], mut en())
         assert again.to_trash.len() == 2 && has("/d/f", "now")
     }
 }
@@ -543,7 +543,7 @@ test "restoring from the trash refuses a taken place and an emptied trash" {
         throw_all(["/d/f", "/d/g"])?
         put("/d/f", "newer")?
         std.sys.Fs.remove("/t/files/g")?
-        let r = undo(step, "/t/files", mut en())
+        let r = undo(step, ["/t/files"], mut en())
         assert r.text.is_empty() && !r.problem.is_empty() && r.step is .None
         assert has("/d/f", "newer") && has("/t/files/f", "mine") && !here("/d/g")
     }
@@ -553,13 +553,85 @@ test "the stack drops what can't be undone, and a new step ends redoing" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/d/one")?
         let s = UndoStack.new()
-        assert !s.can_undo() && s.undo("", mut en()).problem == "Nothing to undo"
-        assert s.redo("", mut en()).problem == "Nothing to redo"
+        assert !s.can_undo() && s.undo([], mut en()).problem == "Nothing to undo"
+        assert s.redo([], mut en()).problem == "Nothing to redo"
         s.push(.MadeFolder { path: "/d/one" })
         s.push(.MadeFolder { path: "/d/missing" })
-        assert !s.undo("", mut en()).problem.is_empty() && !s.can_redo()
-        assert s.undo("", mut en()).problem.is_empty() && s.can_redo() && !s.can_undo()
+        assert !s.undo([], mut en()).problem.is_empty() && !s.can_redo()
+        assert s.undo([], mut en()).problem.is_empty() && s.can_redo() && !s.can_undo()
         s.push(.MadeFolder { path: "/d/two" })
         assert !s.can_redo()
+    }
+}
+
+priv fn pair(from: str, to: str) -> Renaming { Renaming { from: from.clone(), to: to.clone() } }
+
+test "new names keep the extension and count" {
+    let files: Vec<str> = ["IMG_1.jpg", "IMG_2.tar.gz", "IMG.d"]
+    let dirs: Vec<bool> = [false, false, true]
+    assert new_names(files, dirs, .Replace, "IMG", "Отпуск") == ["Отпуск_1.jpg", "Отпуск_2.tar.gz", "Отпуск.d"]
+    assert new_names(files, dirs, .Replace, "", "x") == files
+    assert new_names(files, dirs, .Pattern, "Море ## (*)", "") == ["Море 01 (IMG_1).jpg", "Море 02 (IMG_2).tar.gz", "Море 03 (IMG.d)"]
+    assert new_names(["a", "b"], [false, false], .Pattern, "same", "") == ["same", "same"]
+    assert bad_names(["same", "same", "ok", "", "a/b"]) == [true, true, false, true, true]
+    assert new_name("x.txt", false, .Pattern, "#", "", 120) == "120.txt"
+}
+
+test "many are renamed at once, even trading names, and go back together" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d")?
+        for n in ["a", "b", "c"] { std.sys.write_text("/d/$n", n)? }
+        let (why, step) = rename_step("", [pair("/d/a", "/d/b"), pair("/d/b", "/d/a"), pair("/d/c", "/d/c")], .En)
+        assert why.is_empty() && has("/d/b", "a") && has("/d/a", "b") && std.sys.Fs.list("/d")?.len() == 3
+        let .Some(s) = step else { assert false; return }
+        let back = undo(s, [], mut en())
+        assert back.problem.is_empty() && has("/d/a", "a") && has("/d/b", "b")
+        let .Some(b) = back.step else { assert false; return }
+        assert redo(b, [], mut en()).problem.is_empty() && has("/d/b", "a")
+    }
+}
+
+test "a batch that can't be finished changes nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        for n in ["a", "b", "mine"] { std.sys.write_text("/d/$n", n)? }
+        let (why, step) = rename_step("", [pair("/d/a", "/d/x"), pair("/d/b", "/d/mine")], .En)
+        assert why.contains("taken") && step is .None
+        assert has("/d/a", "a") && has("/d/b", "b") && has("/d/mine", "mine") && std.sys.Fs.list("/d")?.len() == 3
+        let (gone, _) = rename_step("/d/new", [pair("/d/a", "/d/new/a"), pair("/d/nothing", "/d/new/nothing")], .En)
+        assert !gone.is_empty() && has("/d/a", "a") && !here("/d/new")
+    }
+}
+
+test "files gathered in a new folder come back out of it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d/sub")?
+        std.sys.write_text("/d/a", "1")?
+        let (why, step) = rename_step("/d/new", [pair("/d/a", "/d/new/a"), pair("/d/sub", "/d/new/sub")], .En)
+        assert why.is_empty() && has("/d/new/a", "1") && here("/d/new/sub")
+        let .Some(s) = step else { assert false; return }
+        std.sys.write_text("/d/new/later", "2")?
+        assert undo(s, [], mut en()).problem.is_empty() && has("/d/a", "1") && here("/d/sub")
+        // Something that came later keeps the folder.
+        assert has("/d/new/later", "2")
+    }
+}
+
+test "a disk's own trash keeps paths from the top of the disk" {
+    assert origin_in("/m/usb/.Trash-1000/files", "[Trash Info]\nPath=docs/a%20b.txt\n") == .Some("/m/usb/docs/a b.txt")
+    assert origin_in("/m/usb/.Trash/1000/files", "Path=a") == .Some("/m/usb/a")
+    assert origin_in("/m/usb/.Trash-1000/files", "Path=/m/usb/a") == .Some("/m/usb/a")
+    // A stick from someone else must not decide to write into the home folder.
+    assert origin_in("/m/usb/.Trash-1000/files", "Path=../../home/u/.bashrc") is .None
+    assert origin_in("/m/usb/.Trash-1000/files", "Path=/home/u/.bashrc") is .None
+    assert origin_in("/h/.local/share/Trash/files", "Path=/h/a") == .Some("/h/a") && origin_in("/h/.local/share/Trash/files", "Path=a") is .None
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/m/usb/.Trash-1000/files")?
+        std.sys.Fs.make_dir_all("/m/usb/.Trash-1000/info")?
+        std.sys.write_text("/m/usb/a", "1")?
+        let step = trashed_step(["/m/usb/a"])
+        std.sys.Fs.rename("/m/usb/a", "/m/usb/.Trash-1000/files/a")?
+        std.sys.write_text("/m/usb/.Trash-1000/info/a.trashinfo", "[Trash Info]\nPath=a\nDeletionDate=2026-01-01T00:00:00\n")?
+        assert undo(step, ["/home/Trash/files", "/m/usb/.Trash-1000/files"], mut en()).problem.is_empty() && has("/m/usb/a", "1")
     }
 }

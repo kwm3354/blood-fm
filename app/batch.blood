@@ -1,0 +1,144 @@
+/// Renaming the chosen files together, with the new names shown before anything happens.
+namespace fm.app
+
+const BATCH_SHOWN: u64 = 7
+
+pub struct Batch {
+    pub paths: Vec<str>
+    pub names: Vec<str>
+    pub dirs: Vec<bool>
+    pub rule: fm.NameRule = .Replace
+    pub problem: str = ""
+}
+
+/// What the files would be called with what is typed now.
+pub fn App.batch_names(a: App, b: Batch) -> Vec<str> { fm.new_names(b.names, b.dirs, b.rule, a.edit.value, a.edit_more.value) }
+
+priv fn open_batch(mut a: App) {
+    let b = Batch { paths: a.picked_paths(), names: [], dirs: [] }
+    for path in b.paths { b.names.push(short_name(path)) }
+    for row in 0..a.rows.len() { if a.marks[row] { b.dirs.push(a.entries[a.rows[row]].kind == std.sys.FileKind.Dir) } }
+    edit_text(mut a, "", 0)
+    a.edit_more.set("")
+    a.batch = .Some(move b)
+    a.focus = .Batch
+}
+
+priv fn batch_rule(mut a: App, rule: fm.NameRule) {
+    let .Some(b) = std.mem.replace(mut a.batch, .None) else { return }
+    if b.rule != rule {
+        b.rule = rule
+        b.problem = ""
+        let start = if rule == fm.NameRule.Pattern { "* #" } else { "" }
+        edit_text(mut a, start, start.len())
+    }
+    a.batch = .Some(move b)
+    a.focus = .Batch
+}
+
+priv fn submit_batch(mut a: App) needs { std.sys.Fs } {
+    let .Some(b) = std.mem.replace(mut a.batch, .None) else { return }
+    let names = a.batch_names(b)
+    if fm.bad_names(names).contains(true) {
+        // The window shows which ones in red.
+        a.batch = .Some(move b)
+        return
+    }
+    let items: Vec<fm.Renaming> = []
+    for i in 0..names.len() {
+        if names[i] != b.names[i] { items.push(fm.Renaming { from: b.paths[i].clone(), to: std.path.join(std.path.parent(b.paths[i]) ?? "/", names[i]) }) }
+    }
+    a.focus = .Files
+    if items.is_empty() { return }
+    let n = items.len()
+    let (problem, step) = fm.rename_step("", move items, a.lang)
+    if !problem.is_empty() {
+        b.problem = move problem
+        a.batch = .Some(move b)
+        a.focus = .Batch
+        return
+    }
+    if step is .Some(s) { a.done.push(s.clone()) }
+    a.load()
+    for name in names { if a.row_named(name) is .Some(r) { mark(mut a, r, true); a.selected = .Some(r) } }
+    a.status = a.lang.say("Переименовано: $n", "Renamed: $n")
+    a.offer = a.status.clone()
+}
+
+/// Makes the folder `name` and moves the chosen files into it. Returns what went wrong, or empty text.
+priv fn gather(mut a: App, name: str) -> str needs { std.sys.Fs } {
+    let folder = std.path.join(a.hist.current, name)
+    let items: Vec<fm.Renaming> = []
+    for path in a.picked_paths() { items.push(fm.Renaming { from: path.clone(), to: std.path.join(folder, short_name(path)) }) }
+    let n = items.len()
+    let (problem, step) = fm.rename_step(folder, move items, a.lang)
+    if !problem.is_empty() { return move problem }
+    if step is .Some(s) { a.done.push(s.clone()) }
+    a.load()
+    select_name(mut a, name)
+    a.status = a.lang.say("Собрано в папку: $n", "Moved into the folder: $n")
+    a.offer = a.status.clone()
+    ""
+}
+
+/// Where the first field is, for putting the caret there.
+pub fn batch_field() -> ui.Id { ui.key("window").child("batch").child("card").child("one") }
+
+priv fn batch_card(a: App, b: Batch, k: Ink, mut v: ui.View<Msg>) {
+    let l = a.lang
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line) })
+    let field = v.style(ui.Style { pad: ui.Insets.xy(11.0, 7.0), radius: 8.0, bg: .Some(k.well), border_w: 1.0, border: .Some(k.line), color: .Some(k.text), font: ui.Font.sized(13.0, 0) })
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
+    let dim = v.style(text_style(12.5, 0, k.muted))
+    let names = a.batch_names(b)
+    let bad = fm.bad_names(names)
+    let wrong = bad.contains(true)
+    let changed: u64 = 0
+    for i in 0..names.len() { if names[i] != b.names[i] { changed += 1 } }
+    let dead = wrong || changed == 0
+    let pattern = b.rule == fm.NameRule.Pattern
+    v.col("batch", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .SubmitBatch)
+        v.col("card", ui.Box { w: .Fixed(600.0), gap: 10.0, style: card }) { mut v =>
+            v.text("title", l.say("Переименовать файлы: ${b.names.len()}", "Rename ${b.names.len()} items"), v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text)))
+            v.row("rules", ui.Box { h: .Fixed(32.0), gap: 4.0 }) { mut v =>
+                for i in 0..2u64 {
+                    let rule: fm.NameRule = if i == 0 { .Replace } else { .Pattern }
+                    let base = if b.rule == rule { k.pick } else { k.pop }
+                    v.row_ix(i, ui.Box { w: .Fixed(170.0), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 7.0, bg: .Some(base), hover_bg: .Some(k.lit(base)) }) }) { mut v =>
+                        v.on_click(.BatchRule(rule))
+                        v.text("label", if i == 0 { l.say("Найти и заменить", "Find and replace") } else { l.say("По шаблону", "From a pattern") }, v.style(text_style(13.0, if b.rule == rule { ui.FACE_SEMIBOLD } else { 0 }, k.text)))
+                    }
+                }
+            }
+            v.text_field("one", if pattern { l.say("Шаблон", "Pattern") } else { l.say("Что найти", "Find") }, a.edit, ui.FieldSpec { style: field }) { move c => .Edit(move c) }
+            if pattern { v.text("help", l.say("* это старое имя, # это номер, ## это номер с нулём: 01, 02", "* is the old name, # the number, ## the number with a zero: 01, 02"), dim) }
+            else { v.text_field("two", l.say("На что заменить", "Replace with"), a.edit_more, ui.FieldSpec { style: field }) { move c => .EditMore(move c) } }
+            v.col("list", ui.Box { h: .Fixed(BATCH_SHOWN.to_f32() * 25.0) }) { mut v =>
+                // A bad name further down comes first, or nobody would see it.
+                let from: u64 = 0
+                if wrong { for i in 0..bad.len() { if bad[i] { from = if i < BATCH_SHOWN { 0 } else { i }; break } } }
+                for i in from..std.num.min(from + BATCH_SHOWN, names.len()) {
+                    let same = names[i] == b.names[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(25.0), align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("old", fit(b.names[i], 250.0, ui.Font.sized(13.0, 0), mut v), .Fixed(256.0), .Hug, v.style(text_style(13.0, 0, k.muted)))
+                        v.text("to", "→", dim)
+                        v.text_box("new", fit(if names[i].is_empty() { l.say("пустое имя", "no name") } else { names[i].clone() }, 256.0, ui.Font.sized(13.0, 0), mut v), .Fill, .Hug, v.style(text_style(13.0, 0, if bad[i] { k.danger } else if same { k.muted } else { k.text })))
+                    }
+                }
+            }
+            v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let note = if !b.problem.is_empty() { b.problem.clone() } else if wrong { l.say("Имена повторяются или недопустимы", "Names repeat or can't be used") } else if names.len() > BATCH_SHOWN { l.say("и ещё ${names.len() - BATCH_SHOWN}", "and ${names.len() - BATCH_SHOWN} more") } else { "" }
+                v.text_box("note", fit(note, 300.0, ui.Font.sized(12.5, 0), mut v), .Fill, .Hug, if wrong || !b.problem.is_empty() { v.style(text_style(12.5, 0, k.danger)) } else { dim })
+                prompt_button("cancel", l.say("Отмена", "Cancel"), plain, v.style(text_style(13.0, 0, k.text)), .Dismiss, mut v)
+                let fill = if dead { k.well } else { k.accent }
+                v.row("ok", ui.Box { w: .Fixed(130.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(fill), hover_bg: .Some(if dead { fill } else { ui.Color.over_srgb(k.accent, k.text, 0.12) }) }) }) { mut v =>
+                    if !dead { v.on_click(.SubmitBatch) }
+                    v.text("label", l.say("Переименовать", "Rename"), v.style(text_style(13.0, ui.FACE_SEMIBOLD, if dead { k.muted } else { k.on_accent })))
+                }
+            }
+        }
+    }
+}

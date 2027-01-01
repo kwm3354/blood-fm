@@ -1502,6 +1502,7 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
     s->x11_w_px = pw;
     s->x11_h_px = ph;
     s->x11_argb_colormap = attrs.colormap;
+    if (!argb) first_look_show(s->xcb, win, scr->root_depth, pw, ph, es);
     return true;
 }
 

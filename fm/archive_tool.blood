@@ -1,0 +1,149 @@
+/// The last resort for archives: libarchive, which GNOME brings along, driven by Python. It opens 7z and
+/// rar where no program for them is installed.
+namespace fm
+
+/// Arguments: `unpack ARCHIVE FOLDER`, or `pack ARCHIVE NAME...` for files in the current folder.
+const LIBARCHIVE_TOOL: str = r#"
+import ctypes as c, os, re, stat, sys
+
+EOF, WARN = 1, -20
+# Times and permissions; nothing outside the folder, through links or otherwise; nothing twice.
+EXTRACT = 0x2 | 0x4 | 0x8 | 0x100 | 0x200 | 0x10000
+
+
+def stop(text):
+    sys.stderr.write("libarchive: %s\n" % text)
+    sys.exit(1)
+
+
+try:
+    lib = c.CDLL("libarchive.so.13")
+except OSError:
+    sys.exit(127)
+
+
+def fn(name, result, *args):
+    f = getattr(lib, "archive_" + name)
+    f.restype, f.argtypes = result, args
+    return f
+
+
+P, S, I = c.c_void_p, c.c_char_p, c.c_int
+error = fn("error_string", S, P)
+
+
+def check(code, archive):
+    if code < WARN:
+        stop((error(archive) or b"unknown error").decode("utf-8", "replace"))
+    return code
+
+
+def volumes(path):
+    # All parts of a split archive in order, or the file alone.
+    folder, name = os.path.split(path)
+    names = os.listdir(folder)
+    for shape in (r"(.*\.part)(\d+)(\.rar)", r"(.*\.7z\.)(\d+)()"):
+        m = re.fullmatch(shape, name, re.I | re.S)
+        if not m:
+            continue
+        parts = {}
+        for n in names:
+            x = re.fullmatch(shape, n, re.I | re.S)
+            if x and x[1] == m[1]:
+                parts[int(x[2])] = n
+        last = max(parts, default=0)
+        if set(range(1, last + 1)) - set(parts):
+            stop("missing volume")
+        return [os.path.join(folder, parts[i]) for i in range(1, last + 1)]
+    if name.lower().endswith(".rar"):
+        old = [n for n in names if re.fullmatch(re.escape(name[:-4]) + r"\.r\d\d", n, re.I)]
+        return [path] + [os.path.join(folder, n) for n in sorted(old, key=str.lower)]
+    return [path]
+
+
+def goes_on(path):
+    # Whether the rar's end mark says that another volume follows. libarchive takes what it has for everything.
+    with open(path, "rb") as f:
+        new = f.read(8) == b"Rar!\x1a\x07\x01\x00"
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 32))
+        end = f.read()
+    if new:
+        # Zeros may follow the mark.
+        return end.rstrip(b"\0").endswith(b"\x03\x05\x04\x01")
+    for i in range(len(end) - 6):
+        if end[i + 2] == 0x7B and end[i + 5] | end[i + 6] << 8 == len(end) - i:
+            return end[i + 3] & 1 == 1
+    return False
+
+
+def unpack(path, folder):
+    a = fn("read_new", P)()
+    for what in ("format_7zip", "format_rar", "format_rar5", "format_zip", "format_tar", "filter_gzip", "filter_xz", "filter_bzip2", "filter_zstd"):
+        fn("read_support_" + what, I, P)(a)
+    parts = volumes(path)
+    if path.lower().endswith(".rar") and goes_on(parts[-1]):
+        stop("missing volume")
+    files = [os.fsencode(p) for p in parts]
+    check(fn("read_open_filenames", I, P, P, c.c_size_t)(a, (S * (len(files) + 1))(*files, None), 1 << 20), a)
+    out = fn("write_disk_new", P)()
+    fn("write_disk_set_options", I, P, I)(out, EXTRACT)
+    os.chdir(folder)
+    step, take = fn("read_next_header", I, P, P), fn("read_extract2", I, P, P, P)
+    locked = fn("entry_is_encrypted", I, P)
+    entry = P()
+    while check(step(a, c.byref(entry)), a) != EOF:
+        if locked(entry):
+            stop("password needed")
+        check(take(a, entry, out), a)
+    check(fn("read_close", I, P)(a), a)
+    # Folders get their times and permissions only now.
+    check(fn("write_close", I, P)(out), out)
+
+
+def pack(path, names):
+    a = fn("write_new", P)()
+    zipped = path.endswith(".zip")
+    check(fn("write_set_format_zip" if zipped else "write_set_format_7zip", I, P)(a), a)
+    check(fn("write_set_options", I, P, S)(a, b"hdrcharset=UTF-8" if zipped else b"compression=lzma2"), a)
+    # It gathers everything in a temporary file first, and /tmp may be small.
+    os.environ["TMPDIR"] = os.path.dirname(path)
+    check(fn("write_open_filename", I, P, S)(a, os.fsencode(path)), a)
+    new, free = fn("entry_new", P), fn("entry_free", None, P)
+    look, head, put = fn("read_disk_entry_from_file", I, P, P, I, P), fn("write_header", I, P, P), fn("write_data", c.c_ssize_t, P, P, c.c_size_t)
+    set_name, set_source = fn("entry_copy_pathname", None, P, S), fn("entry_copy_sourcepath", None, P, S)
+    disk = fn("read_disk_new", P)()
+    fn("read_disk_set_symlink_physical", I, P)(disk)
+    left = list(reversed(names))
+    while left:
+        name = left.pop()
+        mode = os.lstat(name).st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            continue
+        entry = new()
+        set_name(entry, os.fsencode(name))
+        set_source(entry, os.fsencode(name))
+        check(look(disk, entry, -1, None), disk)
+        check(head(a, entry), a)
+        free(entry)
+        if stat.S_ISDIR(mode):
+            left += [os.path.join(name, n) for n in sorted(os.listdir(name), reverse=True)]
+        elif stat.S_ISREG(mode):
+            with open(name, "rb") as f:
+                while True:
+                    data = f.read(1 << 20)
+                    if not data:
+                        break
+                    if put(a, data, len(data)) < 0:
+                        check(-30, a)
+    check(fn("write_close", I, P)(a), a)
+
+
+try:
+    if sys.argv[1] == "unpack":
+        unpack(sys.argv[2], sys.argv[3])
+    else:
+        pack(sys.argv[2], sys.argv[3:])
+except OSError as e:
+    stop("%s: %s" % (e.filename, e.strerror))
+"#

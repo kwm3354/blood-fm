@@ -74,6 +74,12 @@ priv fn scroll_choice(mut a: App, by: i64) {
     a.chooser = .Some(move c)
 }
 
+priv fn tick_box(on: bool, k: Ink, mut v: ui.View<Msg>) {
+    v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(if on { k.accent } else { k.muted }), bg: .Some(if on { k.accent } else { k.pop }) }) }) { mut v =>
+        if on { icon("tick", I_TICK, 12.0, k.on_accent, mut v) }
+    }
+}
+
 priv fn chooser(a: App, c: Chooser, k: Ink, mut v: ui.View<Msg>) {
     let l = a.lang
     let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
@@ -106,9 +112,7 @@ priv fn chooser(a: App, c: Chooser, k: Ink, mut v: ui.View<Msg>) {
             if !c.mime.is_empty() {
                 v.row("always", ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) }) }) { mut v =>
                     v.on_click(.AlwaysApp)
-                    v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(if c.always { k.accent } else { k.muted }), bg: .Some(if c.always { k.accent } else { k.pop }) }) }) { mut v =>
-                        if c.always { icon("tick", I_TICK, 12.0, k.on_accent, mut v) }
-                    }
+                    tick_box(c.always, k, mut v)
                     v.text("label", l.say("Всегда открывать так файлы этого типа", "Always use it for files of this type"), v.style(text_style(13.0, 0, k.text)))
                 }
             }

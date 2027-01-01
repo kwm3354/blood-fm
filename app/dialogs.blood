@@ -25,7 +25,7 @@ priv fn place_items(a: App, i: u64) -> Vec<Item> {
         out.push(Item { icon: I_CLOSE, label: l.say("Убрать из закладок", "Remove the bookmark"), msg: .DropMark(i), gap: true })
     }
     if (p.kind == PlaceKind.Disk || p.kind == PlaceKind.Stick) && p.path != "/" { out.push(Item { icon: I_EJECT, label: l.say("Отключить", "Unmount"), msg: .Unmount(i), gap: true }) }
-    if p.kind == PlaceKind.Bin { out.push(Item { icon: I_TRASH, label: l.say("Очистить корзину", "Empty the trash"), msg: .EmptyBin, on: a.in_bin() && !a.entries.is_empty(), gap: true }) }
+    if p.kind == PlaceKind.Bin || p.kind == PlaceKind.DiskBin { out.push(Item { icon: I_TRASH, label: l.say("Очистить корзину", "Empty the trash"), msg: .EmptyBin, on: p.path == a.hist.current && !a.entries.is_empty(), gap: true }) }
     move out
 }
 
@@ -34,6 +34,10 @@ priv fn menu_items(a: App, m: Menu) -> Vec<Item> {
     let l = a.lang
     let out: Vec<Item> = []
     let bin = a.in_bin()
+    if m.packing {
+        for e in [".zip", ".7z", ".tar.xz"] { out.push(Item { icon: I_ZIP, label: l.say("Сжать в $e", "Pack into $e"), msg: .Pack(e.clone()) }) }
+        return move out
+    }
     if m.on_file {
         if !m.many { out.push(Item { icon: I_OPEN, label: l.say("Открыть", "Open"), hint: "Enter", msg: .OpenSelected }) }
         if bin {
@@ -49,15 +53,17 @@ priv fn menu_items(a: App, m: Menu) -> Vec<Item> {
         if folder { out.push(Item { icon: I_PLUS, label: l.say("Открыть в новой вкладке", "Open in a new tab"), msg: .OpenTab(path.clone()) }) }
         out.push(Item { icon: I_COPY, label: l.say("Копировать", "Copy"), hint: "Ctrl+C", msg: .Copy, gap: !m.many })
         out.push(Item { icon: I_CUT, label: l.say("Вырезать", "Cut"), hint: "Ctrl+X", msg: .Cut })
-        if !m.many { out.push(Item { icon: I_RENAME, label: l.say("Переименовать…", "Rename…"), hint: "F2", msg: .Rename }) }
+        if folder && !a.clip.is_empty() { out.push(Item { icon: I_PASTE, label: l.say("Вставить в эту папку", "Paste into this folder"), msg: .PasteInto }) }
+        out.push(Item { icon: I_MOVE, label: l.say("Переместить в…", "Move to…"), hint: "Ctrl+Shift+M", msg: .MoveTo, gap: true })
+        out.push(Item { icon: I_COPY, label: l.say("Копировать в…", "Copy to…"), hint: "Ctrl+Shift+C", msg: .CopyTo })
+        out.push(Item { icon: I_RENAME, label: l.say("Переименовать…", "Rename…"), hint: "F2", msg: .Rename })
+        if m.many { out.push(Item { icon: I_NEW, label: l.say("Собрать в новую папку…", "Put into a new folder…"), msg: .Gather }) }
         out.push(Item { icon: I_DOCUMENT, label: l.say("Скопировать путь", "Copy the path"), msg: .CopyPath, gap: true })
         if folder { out.push(Item { icon: I_MARK, label: l.say("В закладки", "Add to bookmarks"), msg: .AddMark }) }
         if !path.is_empty() && !folder && fm.archive_kind(short_name(path)) is .Some(_) { out.push(Item { icon: I_ZIP, label: l.say("Распаковать сюда", "Unpack here"), msg: .Unpack, gap: true }) }
         else {
-            out.push(Item { icon: I_ZIP, label: l.say("Сжать в .zip", "Pack into .zip"), msg: .Pack(".zip"), gap: true })
-            out.push(Item { icon: I_ZIP, label: l.say("Сжать в .tar.xz", "Pack into .tar.xz"), msg: .Pack(".tar.xz") })
+            out.push(Item { icon: I_ZIP, label: l.say("Сжать…", "Pack…"), msg: .PackMenu { x: m.x, y: m.y, many: m.many }, gap: true })
         }
-        if !m.many { out.push(Item { icon: I_PANE, label: if a.peek { l.say("Спрятать просмотр", "Hide the preview") } else { l.say("Показать просмотр", "Show the preview") }, hint: l.say("Пробел", "Space"), msg: .Peek, gap: true }) }
         out.push(Item { icon: I_INFO, label: l.say("Свойства", "Properties"), hint: "Alt+Enter", msg: .Properties })
         out.push(Item { icon: I_TRASH, label: l.say("В корзину", "Move to trash"), hint: "Delete", msg: .Trash, gap: true })
         return move out
@@ -162,7 +168,7 @@ priv fn name_prompt(p: Prompt, edit: ui.TextField, k: Ink, lang: fm.Lang, mut v:
         v.key(.Escape, ui.Mods {}, .Dismiss)
         v.key(.Enter, ui.Mods {}, .SubmitName)
         v.col("card", ui.Box { w: .Fixed(380.0), gap: 12.0, style: card }) { mut v =>
-            v.text("title", if renaming { lang.say("Переименовать", "Rename") } else { lang.say("Новая папка", "New folder") }, title)
+            v.text("title", if renaming { lang.say("Переименовать", "Rename") } else if p.gather { lang.say("Собрать в новую папку", "Put into a new folder") } else { lang.say("Новая папка", "New folder") }, title)
             v.text_field("name", lang.say("Имя", "Name"), edit, ui.FieldSpec { style: field }) { move c => .Edit(move c) }
             if !p.error.is_empty() { v.text("error", p.error, bad) }
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>

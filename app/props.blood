@@ -11,6 +11,7 @@ pub struct Props {
     pub asked: bool = false
     pub parts: Vec<fm.Measure> = []
     pub has_dir: bool = false
+    pub problem: str = ""
 }
 
 priv fn open_props(mut a: App) needs { std.sys.Fs } {
@@ -62,6 +63,47 @@ priv fn prop(i: u64, label: str, value: str, k: Ink, mut v: ui.View<Msg>) {
     }
 }
 
+/// Whether the permissions of what is shown can be changed here: one file or folder of the user's own.
+pub fn App.can_chmod(a: App, p: Props) -> bool {
+    if p.facts is .Some(f) && p.owner is .Some(o) { p.paths.len() == 1 && f.mode != 0 && f.kind != std.sys.FileKind.Symlink && "${o.uid}" == a.uid } else { false }
+}
+
+/// May run as a program: for everyone who can read it.
+pub fn run_bits(mode: u64) -> u64 { (mode & 292) >> 2 }
+
+priv fn access_toggle(i: u64, label: str, w: f32, on: bool, mode: u64, k: Ink, mut v: ui.View<Msg>) {
+    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 9.0, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0), radius: 6.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) }) }) { mut v =>
+        v.on_click(.SetAccess(mode))
+        tick_box(on, k, mut v)
+        v.text("label", label, v.style(text_style(13.0, 0, k.text)))
+    }
+}
+
+/// A line for the owner, the group and everybody else, each with what they may do.
+priv fn access_grid(f: fm.Facts, k: Ink, l: fm.Lang, mut v: ui.View<Msg>) {
+    let dir = f.kind == std.sys.FileKind.Dir
+    let who: [str; 3] = [l.say("Владелец", "Owner"), l.say("Группа", "Group"), l.say("Остальные", "Others")]
+    let what: [str; 3] = [l.say("чтение", "read"), l.say("запись", "write"), if dir { l.say("вход", "enter") } else { l.say("запуск", "run") }]
+    v.col("access", ui.Box { gap: 0.0 }) { mut v =>
+        for w in 0..3u64 {
+            v.row_ix(w, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                v.text_box("who", who[w], .Fixed(104.0), .Hug, v.style(text_style(13.0, 0, k.muted)))
+                for i in 0..3u64 {
+                    let bit: u64 = 256 >> (w * 3 + i)
+                    access_toggle(i, what[i], 104.0, f.mode & bit != 0, f.mode ^ bit, k, mut v)
+                }
+            }
+        }
+        if !dir {
+            let all = run_bits(f.mode)
+            let on = f.mode & 73 != 0
+            v.row("run", ui.Box { h: .Fixed(28.0), style: v.style(ui.Style { pad: ui.Insets { left: 104.0, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+                access_toggle(0, l.say("Запускать как программу", "Run as a program"), 312.0, on, if on { f.mode & 4022 } else { f.mode | all }, k, mut v)
+            }
+        }
+    }
+}
+
 priv fn props_card(a: App, p: Props, k: Ink, mut v: ui.View<Msg>) {
     let l = a.lang
     let bytes: u64 = 0
@@ -101,6 +143,8 @@ priv fn props_card(a: App, p: Props, k: Ink, mut v: ui.View<Msg>) {
                 v.text_box("name", fit(name, 360.0, ui.Font.sized(16.0, ui.FACE_SEMIBOLD), mut v), .Fill, .Hug, v.style(text_style(16.0, ui.FACE_SEMIBOLD, k.text)))
             }
             v.col("rows", ui.Box { gap: 0.0 }) { mut v => for i in 0..rows.len() { prop(i, rows[i].0, rows[i].1, k, mut v) } }
+            if p.facts is .Some(f) && a.can_chmod(p) { access_grid(f, k, l, mut v) }
+            if !p.problem.is_empty() { v.text("problem", p.problem, v.style(text_style(12.5, 0, k.danger))) }
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                 let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
                 prompt_button("close", l.say("Закрыть", "Close"), plain, v.style(text_style(13.0, 0, k.text)), .Dismiss, mut v)
