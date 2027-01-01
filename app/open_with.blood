@@ -1,0 +1,121 @@
+/// "Open with": which programs there are, which of them fit, and the window to choose one in.
+namespace fm.app
+
+const APPS_SHOWN: u64 = 9
+
+/// The open question which program to use.
+pub struct Chooser {
+    pub paths: Vec<str>
+    pub mime: str
+    pub names: Vec<str>
+    /// The first so many are made for this type; the rest are all other programs.
+    pub fit: u64
+    pub at: u64 = 0
+    pub top: u64 = 0
+    /// Open files of this type with it from now on.
+    pub always: bool = false
+}
+
+/// Programs in the order `Chooser.names` shows them.
+pub struct Programs { pub all: Vec<fm.Opener>, pub order: Vec<u64> }
+
+priv fn find_programs(path: str, lang: fm.Lang) -> (str, Programs, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mime = ask("xdg-mime", ["query", "filetype", path.clone()]).trim()
+    let places = fm.app_places(fm.AppEnv {
+        home: std.sys.Env.var("HOME") ?? "/", config_home: std.sys.Env.var("XDG_CONFIG_HOME") ?? "", config_dirs: std.sys.Env.var("XDG_CONFIG_DIRS") ?? ""
+        data_home: std.sys.Env.var("XDG_DATA_HOME") ?? "", data_dirs: std.sys.Env.var("XDG_DATA_DIRS") ?? "", current_desktop: std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    })
+    let all = fm.load_openers(places, if lang == fm.Lang.Ru { "ru_RU.UTF-8" } else { "en_US.UTF-8" }, std.sys.Env.var("PATH") ?? "")
+    let order = fm.openers_for(fm.mime_family(mime, std.sys.Fs.read_text("/usr/share/mime/subclasses") ?? ""), fm.load_mime_apps(places), all)
+    let fit = order.len()
+    let taken: Set<str> = Set.new()
+    for i in order { taken.insert(all[i].id.clone()) }
+    let rest: Vec<u64> = []
+    for i in 0..all.len() {
+        // The same id in a less important folder is the same program.
+        if !taken.insert(all[i].id.clone()) || all[i].hidden || all[i].no_display { continue }
+        rest.push(i)
+    }
+    rest.sort_by { x, y => std.text.cmp(std.text.lower(all[x].name), std.text.lower(all[y].name)) }
+    for i in rest { order.push(i) }
+    (move mime, Programs { all: move all, order: move order }, fit)
+}
+
+/// Starts the chosen program with the files, detached from this one.
+priv fn open_with(p: fm.Opener, paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let runs = p.runs(paths, fm.find_terminal(std.sys.Env.var("PATH") ?? ""))
+    let ok = !runs.is_empty()
+    for r in runs {
+        let cmd = std.sys.command("setsid")
+        cmd.args = ["-f", r.program.clone()]
+        cmd.args.append_cloned(r.args)
+        if !r.cwd.is_empty() { cmd.cwd = r.cwd.clone() }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        ok = ok && (try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0) } catch { std.sys.IoError { .. } => false })
+    }
+    ok
+}
+
+/// Keeps the line the keyboard is on in sight.
+priv fn move_choice(mut a: App, by: i64) {
+    let .Some(c) = std.mem.replace(mut a.chooser, .None) else { return }
+    let last = std.num.max(c.names.len().to_i64() - 1, 0)
+    c.at = std.num.clamp(c.at.to_i64() + by, 0, last).to_u64()
+    if c.at < c.top { c.top = c.at }
+    if c.at >= c.top + APPS_SHOWN { c.top = c.at + 1 - APPS_SHOWN }
+    a.chooser = .Some(move c)
+}
+
+priv fn scroll_choice(mut a: App, by: i64) {
+    let .Some(c) = std.mem.replace(mut a.chooser, .None) else { return }
+    let most = if c.names.len() > APPS_SHOWN { c.names.len() - APPS_SHOWN } else { 0 }
+    c.top = std.num.clamp(c.top.to_i64() + by, 0, most.to_i64()).to_u64()
+    a.chooser = .Some(move c)
+}
+
+priv fn chooser(a: App, c: Chooser, k: Ink, mut v: ui.View<Msg>) {
+    let l = a.lang
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line) })
+    let title = v.style(text_style(15.0, ui.FACE_SEMIBOLD, k.text))
+    let dim = v.style(text_style(12.5, 0, k.muted))
+    let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
+    let main = v.style(ui.Style { radius: 8.0, bg: .Some(k.accent), hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.12)) })
+    let text = v.style(text_style(13.5, 0, k.text))
+    v.col("chooser", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .UseApp(c.at))
+        v.key(.Up, ui.Mods {}, .StepApp(-1))
+        v.key(.Down, ui.Mods {}, .StepApp(1))
+        v.col("card", ui.Box { w: .Fixed(440.0), gap: 12.0, style: card }) { mut v =>
+            v.text("title", if c.paths.len() == 1 { shorten(l.say("Открыть «${short_name(c.paths[0])}»", "Open “${short_name(c.paths[0])}”"), 48) } else { l.say("Открыть файлы: ${c.paths.len()}", "Open ${c.paths.len()} files") }, title)
+            if c.names.is_empty() { v.text("none", l.say("Программ не нашлось", "No programs found"), dim) }
+            v.col("list", ui.Box { h: .Fixed(APPS_SHOWN.to_f32() * ITEM_H), gap: 0.0 }) { mut v =>
+                for i in c.top..std.num.min(c.top + APPS_SHOWN, c.names.len()) {
+                    let base = if i == c.at { k.pick } else { k.pop }
+                    v.row_ix(i, ui.Box { h: .Fixed(ITEM_H), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 6.0, bg: .Some(base), hover_bg: .Some(k.lit(base)) }) }) { mut v =>
+                        v.on_click(.UseApp(i))
+                        v.text_box("name", fit(c.names[i], 260.0, ui.Font.sized(13.5, 0), mut v), .Fill, .Hug, text)
+                        if i == 0 && c.fit > 0 { v.text("note", l.say("по умолчанию", "default"), dim) }
+                        else if i >= c.fit { v.text("note", l.say("другая", "other"), dim) }
+                    }
+                }
+            }
+            v.on_input { move ev => match ev.kind { .Wheel { dy, .. } => .Send(.ScrollApps(if dy > 0.0 { 2 } else { -2 })), _ => .Pass } }
+            if !c.mime.is_empty() {
+                v.row("always", ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) }) }) { mut v =>
+                    v.on_click(.AlwaysApp)
+                    v.row("box", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(if c.always { k.accent } else { k.muted }), bg: .Some(if c.always { k.accent } else { k.pop }) }) }) { mut v =>
+                        if c.always { icon("tick", I_TICK, 12.0, k.on_accent, mut v) }
+                    }
+                    v.text("label", l.say("Всегда открывать так файлы этого типа", "Always use it for files of this type"), v.style(text_style(13.0, 0, k.text)))
+                }
+            }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                prompt_button("cancel", l.say("Отмена", "Cancel"), plain, v.style(text_style(13.0, 0, k.text)), .Dismiss, mut v)
+                prompt_button("ok", l.say("Открыть", "Open"), main, v.style(text_style(13.0, ui.FACE_SEMIBOLD, k.on_accent)), .UseApp(c.at), mut v)
+            }
+        }
+    }
+}

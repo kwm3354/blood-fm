@@ -1,0 +1,53 @@
+/// Search below the open folder. What it finds joins the folder's own files in `App.entries`, with a
+/// name relative to the folder (`2024/trip/map.pdf`), so copying, opening and the rest work as usual.
+namespace fm.app
+
+const MOST_FOUND: u64 = 2000
+
+/// The last part of an entry's name: what people call the file.
+pub fn short_name(name: str) -> str { std.path.file_name(name) ?? name.clone() }
+
+/// The folders between the open one and the file. Empty for a file that lies right here.
+pub fn inner_folder(name: str) -> str { if name.contains("/") { std.path.parent(name) ?? "" } else { "" } }
+
+/// Forgets what was found and starts over for the text typed now.
+priv fn hunt_again(mut a: App) {
+    a.entries.truncate(std.num.min(a.own, a.entries.len()))
+    a.taken = 0
+    a.hunt = .None
+    // Files in the trash are known by names of their own, which a search below would mix up.
+    if a.filter.trim().is_empty() || a.locked() { return }
+    a.hunt = .Some(fm.Search.new(a.hist.current, a.filter, a.opts.show_hidden, MOST_FOUND))
+}
+
+pub fn App.hunting(a: App) -> bool { if a.hunt is .Some(h) { !h.done } else { false } }
+
+/// Looks a little further. Returns whether there is more to look through.
+priv fn hunt_some(mut a: App, budget: u64) -> bool needs { std.sys.Fs } {
+    // Rows must not move from under a held mouse button.
+    if !a.hunting() || a.press is .Some(_) || a.grab is .Some(_) { return a.hunting() }
+    let .Some(h) = std.mem.replace(mut a.hunt, .None) else { return false }
+    h.step(budget)
+    let fresh = false
+    for i in a.taken..h.found.len() {
+        // The folder's own files are in the list already.
+        if h.dirs[i].is_empty() { continue }
+        let e: view fm.Entry = h.found[i]
+        a.entries.push(fm.Entry { name: std.path.join(h.dirs[i], e.name), folded: e.folded.clone(), kind: e.kind, size: e.size, modified_ns: e.modified_ns })
+        fresh = true
+    }
+    a.taken = h.found.len()
+    let more = !h.done
+    a.hunt = .Some(move h)
+    if fresh { relist_keeping(mut a) }
+    more
+}
+
+/// What the footer says during and after a search.
+pub fn hunt_text(a: App) -> str {
+    let n = files_or_empty(a.rows.len(), a.lang)
+    let .Some(h) = a.hunt else { return move n }
+    if !h.done { return a.lang.say("Ищу в подпапках… Найдено: ${a.rows.len()}", "Looking in subfolders… Found: ${a.rows.len()}") }
+    if h.capped { return a.lang.say("Показаны первые ${a.rows.len()}, уточните запрос", "Showing the first ${a.rows.len()}, try a longer name") }
+    a.lang.say("Найдено: ${a.rows.len()}", "Found: ${a.rows.len()}")
+}

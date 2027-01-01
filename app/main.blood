@@ -119,6 +119,17 @@ priv fn again(move args: Vec<str>) -> bool needs { std.sys.Process } {
     } catch { std.sys.IoError { .. } => false }
 }
 
+/// Opens one more window, which lives on when this one closes.
+priv fn new_window(dir: str) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("setsid")
+        cmd.args = ["-f", std.sys.Process.self_path()?, dir.clone()]
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code(0)
+    } catch { std.sys.IoError { .. } => false }
+}
+
 /// How many pictures are made at once.
 const THUMB_WORKERS: u64 = 4
 
@@ -177,9 +188,7 @@ priv fn open_terminal(dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std
 /// Bookmarks are shared with Nautilus and the file dialogs.
 priv fn read_marks(config: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(config, "gtk-3.0/bookmarks")) ?? "" }
 
-priv fn change_marks(config: str, path: str, add: bool) needs { std.sys.Fs } {
-    let old = read_marks(config)
-    let new = if add { fm.add_bookmark(old, path) } else { fm.remove_bookmark(old, path) }
+priv fn save_marks(config: str, old: str, new: str) needs { std.sys.Fs } {
     if new == old { return }
     let file = std.path.join(config, "gtk-3.0/bookmarks")
     let _ = try std.sys.Fs.make_dir_all(std.path.join(config, "gtk-3.0"))
@@ -233,9 +242,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
         for i in 3..args.len() { rest.push(args[i].clone()) }
         return run_task(args[1], args[2], move rest)
     }
+    if (args.len() == 3 && args[0] == "--unpack") || (args.len() >= 5 && args[0] == "--pack") { return archive_work(args, language()) }
     if args.len() == 2 && args[0] == "--hold" { return provide { ui.WindowHost } { hold(args[1]) } }
-    let start = if args.len() > 0 { args[0].clone() } else { std.sys.Env.var("HOME") ?? "/" }
-    let a = App.new(std.sys.Fs.resolve(start) ?? start.clone())
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let wish = start_wish(args, home, std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share"), "Trash/files"))
+    let a = App.new(wish.dir.clone())
     a.lang = language()
     a.home = std.sys.Env.var("HOME") ?? "/"
     a.bin = std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(a.home, ".local/share"), "Trash/files")
@@ -256,6 +267,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     a.area = a.area_in(ui.Size { w: 1180.0, h: 740.0 })
     a.focus = .Files
     a.load()
+    for name in wish.names { if a.row_named(name) is .Some(r) { mark(mut a, r, true); a.selected = .Some(r); a.anchor = r } }
+    if a.selected is .Some(r) { reveal(mut a, r); clamp_scroll(mut a) }
+    if wish.props { update(mut a, .Properties) }
     let zoom = a.zoom
     let peek = a.peek
     let tasks: Vec<Task> = []
@@ -270,6 +284,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
     provide { ui.WindowHost } {
         let title = a.lang.say("Файлы", "Files")
         let bounded = false
+        let programs = Programs { all: [], order: [] }
         let code = ui.app.run(title, 1180.0, 740.0, move a, draw) { mut a, move msg, mut cmds =>
             if msg is .Paste && a.shared {
                 let files = parse_file_list(get_files())
@@ -277,7 +292,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 a.clip = files.paths.clone()
             }
             // Narrower than this, the sidebar and the buttons leave no room for names.
-            if !bounded { bounded = ui.WindowHost.set_min_size(ui.WindowHost.main_host(), 720.0, 460.0) != 0 }
+            if !bounded { bounded = ui.WindowHost.set_min_size(ui.WindowHost.main_host(), 720.0, 520.0) != 0 }
             // The window may have been resized since the last message.
             let size = ui.WindowHost.main_size()
             if size != 0 { a.area = a.area_in(ui.Size { w: (size >> 32).to_f32(), h: (size & 0xffffffff).to_f32() }) }
@@ -303,14 +318,32 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
             }
             if (news & 2) != 0 { a.light = is_light() }
             if a.add_mark is .Some(path) {
-                change_marks(config, path, true)
+                let old = read_marks(config)
+                save_marks(config, old, fm.add_bookmark(old, path))
                 a.add_mark = .None
                 a.places = all_places(standard, read_marks(config), disks)
             }
             if a.drop_mark is .Some(path) {
-                change_marks(config, path, false)
+                let old = read_marks(config)
+                save_marks(config, old, fm.remove_bookmark(old, path))
                 a.drop_mark = .None
                 a.places = all_places(standard, read_marks(config), disks)
+            }
+            if a.move_mark is .Some(m) {
+                let old = read_marks(config)
+                save_marks(config, old, fm.move_bookmark(old, m.0, m.1))
+                a.move_mark = .None
+                a.places = all_places(standard, read_marks(config), disks)
+            }
+            if a.name_mark is .Some(m) {
+                let old = read_marks(config)
+                save_marks(config, old, fm.rename_bookmark(old, m.0, m.1))
+                a.name_mark = .None
+                a.places = all_places(standard, read_marks(config), disks)
+            }
+            if a.window is .Some(dir) {
+                if !new_window(dir) { a.status = a.lang.say("Не удалось открыть окно", "Couldn't open a window") }
+                a.window = .None
             }
             if a.mount is .Some(device) {
                 let args = fm.mount_args(device)
@@ -332,6 +365,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
             let waiting: Vec<Task> = []
             for t in tasks {
                 let .Some(f) = take_result(t) else { waiting.push(Task { dir: t.dir.clone(), kind: t.kind, about: t.about.clone() }); continue }
+                if t.kind == TaskKind.Pack || t.kind == TaskKind.Unpack {
+                    if t.about == a.hist.current || a.hist.current == (std.path.parent(f.out) ?? "") { a.reload() }
+                    let name = short_name(f.out)
+                    if f.ok && a.row_named(name) is .Some(_) { select_name(mut a, name) }
+                    a.status = if !f.ok { a.lang.say("Не получилось: ${f.err}", "That didn't work: ${f.err}") }
+                        else if f.err.is_empty() { a.lang.say("Готово: $name", "Done: $name") }
+                        else { a.lang.say("Готово: $name, ${f.err}", "Done: $name, ${f.err}") }
+                    continue
+                }
                 if t.kind == TaskKind.Erase {
                     a.reload()
                     a.status = if f.ok { a.lang.say("Удалено навсегда", "Deleted for good") } else { a.lang.say("Удалось удалить не всё: нет прав", "Not everything was deleted: no permission") }
@@ -346,6 +388,48 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 follow(mut a, mut watching, false)
             }
             tasks = move waiting
+            if a.stop_busy {
+                let others: Vec<Task> = []
+                for t in tasks {
+                    if t.kind == TaskKind.Pack || t.kind == TaskKind.Unpack { stop_archive(t) } else { others.push(Task { dir: t.dir.clone(), kind: t.kind, about: t.about.clone() }) }
+                }
+                tasks = move others
+                a.stop_busy = false
+                a.status = a.lang.say("Остановлено", "Stopped")
+            }
+            for w in a.squeeze {
+                serial += 1
+                if start_archive(runtime, serial, a, w) is .Some(t) { tasks.push(move t) } else { a.status = a.lang.say("Не удалось начать", "Couldn't start") }
+            }
+            a.squeeze = []
+            a.busy = ""
+            for t in tasks {
+                if t.kind == TaskKind.Pack { a.busy = a.lang.say("Сжимаю…", "Packing…") }
+                if t.kind == TaskKind.Unpack { a.busy = a.lang.say("Распаковываю…", "Unpacking…") }
+            }
+            let hunting = hunt_some(mut a, 3000)
+            if std.mem.replace(mut a.props, .None) is .Some(p) {
+                if !p.asked && p.paths.len() == 1 { p.owner = fm.parse_ownership(ask("stat", fm.ownership_args(p.paths[0]))) }
+                p.asked = true
+                a.props = .Some(move p)
+            }
+            let measuring = measure_some(mut a, 3000)
+            if !a.ask_apps.is_empty() {
+                let paths = std.mem.take(mut a.ask_apps)
+                let (mime, found, fitting) = find_programs(paths[0], a.lang)
+                let names: Vec<str> = []
+                for i in found.order { names.push(found.all[i].name.clone()) }
+                programs = move found
+                a.chooser = .Some(Chooser { paths: move paths, mime: move mime, names: move names, fit: fitting })
+            }
+            if std.mem.replace(mut a.use_app, .None) is .Some(i) {
+                if std.mem.replace(mut a.chooser, .None) is .Some(c) && i < programs.order.len() {
+                    let p: view fm.Opener = programs.all[programs.order[i]]
+                    if !open_with(p, c.paths) { a.status = a.lang.say("Не удалось запустить: ${p.name}", "Couldn't start ${p.name}") }
+                    else if c.always { let _ = ask("xdg-mime", ["default", p.id.clone(), c.mime.clone()]) }
+                }
+                a.focus = .Files
+            }
             let counting = count_some(mut a, 6)
             if a.start is .Some(spec) {
                 serial += 1
@@ -374,9 +458,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Proc
                 drop_thumbs(mut a)
             }
             if !want.is_empty() { call_workers(thumbs, mut called) }
-            if (counting || !tasks.is_empty() || drawing || !want.is_empty() || !a.jobs.is_empty() || a.settling) && !ticking {
+            if (counting || hunting || measuring || !tasks.is_empty() || drawing || !want.is_empty() || !a.jobs.is_empty() || a.settling) && !ticking {
                 ticking = true
-                cmds.after(std.time.Duration { ns: if counting { 5_000_000 } else if !want.is_empty() { 40_000_000 } else if drawing || !a.jobs.is_empty() || !tasks.is_empty() { 100_000_000 } else { 500_000_000 } }, .Tick)
+                cmds.after(std.time.Duration { ns: if counting || hunting || measuring { 5_000_000 } else if !want.is_empty() { 40_000_000 } else if drawing || !a.jobs.is_empty() || !tasks.is_empty() { 100_000_000 } else { 500_000_000 } }, .Tick)
             }
             if a.clip_out is .Some(list) {
                 a.shared = put_files(list)

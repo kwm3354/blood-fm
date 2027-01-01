@@ -1,0 +1,88 @@
+/// Packing and unpacking in a process of their own. It finishes the work even when the window is
+/// closed, and leaves the result for the window in the same folder as `tasks.blood` does.
+namespace fm.app
+
+/// Runs one program of `fm.Run` and says why it failed, or nothing.
+priv fn run_tool_of(run: fm.Run, lang: fm.Lang) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(run.program)
+    cmd.args = run.args.clone()
+    if !run.out_path.is_empty() {
+        cmd = std.sys.command("sh")
+        cmd.args = ["-c", "out=$$1; shift; exec \"$$@\" >\"$$out\"", "sh", run.out_path.clone(), run.program.clone()]
+        cmd.args.append_cloned(run.args)
+    }
+    if !run.cwd.is_empty() { cmd.cwd = run.cwd.clone() }
+    cmd.stdout = .Null
+    cmd.stderr = .Capture
+    let ran = try std.sys.run_bytes(cmd, 4_000_000)
+    let .Ok(r) = ran else { return fm.explain_run(run.tool, 127, "", lang) }
+    let code: u64 = if r.status is .Code(c) { c.to_u64() } else { 255 }
+    fm.explain_run(run.tool, code, std.text.from_utf8_lossy(r.stderr), lang)
+}
+
+/// `--unpack DIR ARCHIVE` and `--pack DIR FORMAT FOLDER NAME...`.
+priv fn archive_work(args: Vec<str>, lang: fm.Lang) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    let dir = args[1].clone()
+    let packing = args[0] == "--pack"
+    let _ = try std.sys.write_text(std.path.join(dir, "pid"), "${std.sys.Process.pid()}")
+    let format: fm.PackFormat = if packing && args[2] == ".tar.xz" { .TarXz } else { .Zip }
+    let folder = if packing { args[3].clone() } else { std.path.parent(args[2]) ?? "/" }
+    let problem = ""
+    let staging = ""
+    let made = fm.Finished {}
+    try { staging = fm.start_staging(folder)? } catch { std.sys.IoError { kind, .. } => problem = fm.explain(kind, lang) }
+    if problem.is_empty() {
+        let _ = try std.sys.write_text(std.path.join(dir, "staging"), staging)
+        if packing {
+            let names: Vec<str> = []
+            for i in 4..args.len() { names.push(args[i].clone()) }
+            let only_dir = names.len() == 1 && (try { std.sys.Fs.stat(std.path.join(folder, names[0]))?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false })
+            problem = run_tool_of(fm.pack_run(folder, names, staging, format), lang)
+            if problem.is_empty() { made = fm.finish_pack(staging, fm.pack_name(folder, names, only_dir, format), format, lang) }
+        } else {
+            let facts = fm.zip_facts(args[2])
+            if facts.locked { problem = lang.say("архив защищён паролем", "the archive needs a password") }
+            else if fm.unpack_run(args[2], staging, facts) is .Some(run) { problem = run_tool_of(run, lang) }
+            else { problem = lang.say("такие архивы пока не поддерживаются", "archives of this kind aren't supported yet") }
+            if problem.is_empty() { made = fm.finish_unpack(staging, args[2], lang) }
+        }
+        if problem.is_empty() { problem = made.problem.clone() }
+        if !problem.is_empty() { let _ = try std.sys.Fs.remove_tree(staging) }
+    }
+    if problem.is_empty() && made.dropped > 0 {
+        let _ = try std.sys.write_text(std.path.join(dir, "err"), lang.say("убраны ссылки, которые вели за пределы архива: ${made.dropped}", "links that led outside were removed: ${made.dropped}"))
+    } else { let _ = try std.sys.write_text(std.path.join(dir, "err"), problem) }
+    let _ = try std.sys.write_text(std.path.join(dir, "out"), made.path)
+    let _ = try std.sys.write_text(std.path.join(dir, "status"), if problem.is_empty() { "ok" } else { "bad" })
+    // `blood-fm-PID-task-N`: with that window gone nobody will read the result.
+    let words = (std.path.file_name(dir) ?? "").split("-")
+    let window = if words.len() == 5 { std.num.parse_u64(words[2]) ?? 0 } else { 0 }
+    if window > 0 && !is_alive(window) { let _ = try std.sys.Fs.remove_tree(dir) }
+    0
+}
+
+/// Starts packing (`format` is not empty) or unpacking.
+priv fn start_archive(base: str, serial: u64, a: App, w: Squeeze) -> Option<Task> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(base, "blood-fm-${std.sys.Process.pid()}-task-$serial")
+    let made = try std.sys.Fs.create_dir_mode(dir, 448)
+    if made is .Err(_) { return .None }
+    let args: Vec<str> = if w.format.is_empty() { ["--unpack", dir.clone()] } else { ["--pack", dir.clone(), w.format.clone(), w.folder.clone()] }
+    for n in w.names { args.push(n.clone()) }
+    if !again(move args) { return .None }
+    .Some(Task { dir: move dir, kind: if w.format.is_empty() { .Unpack } else { .Pack }, about: w.folder.clone() })
+}
+
+/// Stops the process with everything it started, and clears up after it.
+priv fn stop_archive(t: Task) needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Fs.read_text(std.path.join(t.dir, "pid")) ?? ""
+    if !pid.is_empty() {
+        // `setsid` made it the leader of its own group.
+        let cmd = std.sys.command("kill")
+        cmd.args = ["-TERM", "--", "-${pid.trim()}"]
+        cmd.stderr = .Null
+        let _ = try std.sys.Process.run_status(cmd)
+    }
+    let staging = std.sys.Fs.read_text(std.path.join(t.dir, "staging")) ?? ""
+    if (std.path.file_name(staging) ?? "").starts_with(".blood-fm-archive") { burn(staging) }
+    let _ = try std.sys.Fs.remove_tree(t.dir)
+}

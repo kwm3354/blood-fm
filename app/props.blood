@@ -1,0 +1,110 @@
+/// Properties of the chosen files: what there is to know, and how much they take with everything inside.
+namespace fm.app
+
+pub struct Props {
+    pub paths: Vec<str>
+    pub kind: str
+    /// Nothing for several files at once.
+    pub facts: Option<fm.Facts> = .None
+    /// Comes from another program, a moment later.
+    pub owner: Option<fm.Ownership> = .None
+    pub asked: bool = false
+    pub parts: Vec<fm.Measure> = []
+    pub has_dir: bool = false
+}
+
+priv fn open_props(mut a: App) needs { std.sys.Fs } {
+    let paths = a.picked_paths()
+    if paths.is_empty() { paths.push(a.hist.current.clone()) }
+    let p = Props { paths: [], kind: "" }
+    for path in paths {
+        let facts = try fm.read_facts(path)
+        let .Ok(f) = facts else { a.status = a.lang.say("Не удалось прочитать: $path", "Couldn't read: $path"); return }
+        if f.kind == std.sys.FileKind.Dir { p.has_dir = true }
+        p.parts.push(fm.Measure.new(path.clone()))
+        if paths.len() == 1 {
+            p.kind = if f.kind == std.sys.FileKind.Symlink { a.lang.say("Ссылка", "Link") } else { kind_name(fm.Entry { name: short_name(path), folded: "", kind: f.kind }, a.lang) }
+            p.facts = .Some(move f)
+        }
+    }
+    p.paths = move paths
+    a.props = .Some(move p)
+}
+
+/// Counts a little more. Returns whether there is something left to count.
+priv fn measure_some(mut a: App, most: u64) -> bool needs { std.sys.Fs } {
+    let .Some(p) = std.mem.replace(mut a.props, .None) else { return false }
+    let more = false
+    for i in 0..p.parts.len() {
+        if p.parts[i].done { continue }
+        more = !p.parts[i].step(most) || i + 1 < p.parts.len()
+        break
+    }
+    a.props = .Some(move p)
+    more
+}
+
+/// `1234567` is `1 234 567`.
+pub fn spaced(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(" ") }
+        out.push(digits[i..i + 1])
+    }
+    move out
+}
+
+priv fn prop(i: u64, label: str, value: str, k: Ink, mut v: ui.View<Msg>) {
+    v.row_ix(i, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed(110.0), .Hug, v.style(text_style(13.0, 0, k.muted)))
+        v.text_box("value", fit(value, 310.0, ui.Font.sized(13.0, 0), mut v), .Fill, .Hug, v.style(text_style(13.0, 0, k.text)))
+    }
+}
+
+priv fn props_card(a: App, p: Props, k: Ink, mut v: ui.View<Msg>) {
+    let l = a.lang
+    let bytes: u64 = 0
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let unread: u64 = 0
+    let done = true
+    for m in p.parts { bytes += m.bytes; files += m.files; dirs += m.folders; unread += m.unread; done = done && m.done }
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    let card = v.style(ui.Style { overlay: true, pad: ui.Insets.all(20.0), radius: 12.0, bg: .Some(k.pop), border_w: 1.0, border: .Some(k.line) })
+    let name = if p.paths.len() == 1 { short_name(p.paths[0]) } else { l.say("Выбрано: ${p.paths.len()}", "Selected: ${p.paths.len()}") }
+    if name.is_empty() { name = p.paths[0].clone() }
+    let rows: Vec<(str, str)> = []
+    if !p.kind.is_empty() { rows.push((l.say("Тип", "Type"), p.kind.clone())) }
+    let exact = if bytes >= 1024 { l.say(" (${spaced(bytes)} байт)", " (${spaced(bytes)} bytes)") } else { "" }
+    rows.push((l.say("Размер", "Size"), "${human_size(bytes, l)}$exact${if done { "" } else { l.say(", считаю…", ", counting…") }}"))
+    if p.has_dir { rows.push((l.say("Внутри", "Inside"), if files + dirs == 0 { l.say("пусто", "empty") } else { l.say("файлов: ${spaced(files)}, папок: ${spaced(dirs)}", "files: ${spaced(files)}, folders: ${spaced(dirs)}") })) }
+    if unread > 0 { rows.push((l.say("Не прочитано", "Unreadable"), "$unread")) }
+    rows.push((l.say("Папка", "Folder"), std.path.parent(p.paths[0]) ?? "/"))
+    if p.facts is .Some(f) {
+        if !f.target.is_empty() { rows.push((l.say("Ведёт в", "Leads to"), f.target.clone())) }
+        rows.push((l.say("Изменён", "Modified"), human_date(f.modified_ns, a.zone, l)))
+        if p.owner is .Some(o) {
+            if o.created_ns is .Some(t) { rows.push((l.say("Создан", "Created"), human_date(t, a.zone, l))) }
+            rows.push((l.say("Владелец", "Owner"), if o.user.is_empty() { "${o.uid}" } else { "${o.user}, ${l.say("группа", "group")} ${if o.group.is_empty() { "${o.gid}" } else { o.group.clone() }}" }))
+        }
+        if !f.access.is_empty() { rows.push((l.say("Права", "Access"), "${f.access} (${f.octal})")) }
+    }
+    v.col("props", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.key(.Enter, ui.Mods {}, .Dismiss)
+        // The nudge (see `drop_read`): opened together with the window, nothing else would start the counting.
+        v.key(.F { n: 12 }, ui.Mods {}, .Dropped)
+        v.col("card", ui.Box { w: .Fixed(470.0), gap: 12.0, style: card }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                if p.has_dir || p.paths.len() > 1 { folder_icon(40.0, k, mut v) } else { file_icon(name, 44.0, k, k.pop, mut v) }
+                v.text_box("name", fit(name, 360.0, ui.Font.sized(16.0, ui.FACE_SEMIBOLD), mut v), .Fill, .Hug, v.style(text_style(16.0, ui.FACE_SEMIBOLD, k.text)))
+            }
+            v.col("rows", ui.Box { gap: 0.0 }) { mut v => for i in 0..rows.len() { prop(i, rows[i].0, rows[i].1, k, mut v) } }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                let plain = v.style(ui.Style { radius: 8.0, bg: .Some(k.pop), hover_bg: .Some(k.lit(k.pop)) })
+                prompt_button("close", l.say("Закрыть", "Close"), plain, v.style(text_style(13.0, 0, k.text)), .Dismiss, mut v)
+            }
+        }
+    }
+}

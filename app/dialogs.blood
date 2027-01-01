@@ -1,7 +1,7 @@
 /// What opens over the window: the right-click menu and questions.
 namespace fm.app
 
-const MENU_W: f32 = 264.0
+const MENU_W: f32 = 288.0
 const ITEM_H: f32 = 31.0
 const GAP_H: f32 = 11.0
 
@@ -18,7 +18,12 @@ priv fn place_items(a: App, i: u64) -> Vec<Item> {
     }
     out.push(Item { icon: I_OPEN, label: l.say("Открыть", "Open"), msg: .Place(i) })
     out.push(Item { icon: I_PLUS, label: l.say("Открыть в новой вкладке", "Open in a new tab"), msg: .OpenTab(p.path.clone()) })
-    if p.kind == PlaceKind.Mark { out.push(Item { icon: I_CLOSE, label: l.say("Убрать из закладок", "Remove the bookmark"), msg: .DropMark(i), gap: true }) }
+    if p.kind == PlaceKind.Mark {
+        out.push(Item { icon: I_RENAME, label: l.say("Переименовать…", "Rename…"), msg: .NameMark(i), gap: true })
+        out.push(Item { icon: I_UP, label: l.say("Поднять", "Move up"), msg: .MoveMark { place: i, up: true }, on: i > 0 && a.places[i - 1].kind == PlaceKind.Mark })
+        out.push(Item { icon: I_DOWN, label: l.say("Опустить", "Move down"), msg: .MoveMark { place: i, up: false }, on: i + 1 < a.places.len() && a.places[i + 1].kind == PlaceKind.Mark })
+        out.push(Item { icon: I_CLOSE, label: l.say("Убрать из закладок", "Remove the bookmark"), msg: .DropMark(i), gap: true })
+    }
     if (p.kind == PlaceKind.Disk || p.kind == PlaceKind.Stick) && p.path != "/" { out.push(Item { icon: I_EJECT, label: l.say("Отключить", "Unmount"), msg: .Unmount(i), gap: true }) }
     if p.kind == PlaceKind.Bin { out.push(Item { icon: I_TRASH, label: l.say("Очистить корзину", "Empty the trash"), msg: .EmptyBin, on: a.in_bin() && !a.entries.is_empty(), gap: true }) }
     move out
@@ -39,13 +44,21 @@ priv fn menu_items(a: App, m: Menu) -> Vec<Item> {
         }
         let path = a.selected_path() ?? ""
         let folder = a.picked == 1 && a.selected is .Some(r) && r < a.rows.len() && a.entries[a.rows[r]].kind == std.sys.FileKind.Dir
+        if !folder && !bin { out.push(Item { icon: I_GRID, label: l.say("Открыть с помощью…", "Open with…"), msg: .OpenWith }) }
+        if !path.is_empty() && (std.path.parent(path) ?? "") != a.hist.current { out.push(Item { icon: I_FOLDER, label: l.say("Показать в папке", "Show in its folder"), msg: .Reveal }) }
         if folder { out.push(Item { icon: I_PLUS, label: l.say("Открыть в новой вкладке", "Open in a new tab"), msg: .OpenTab(path.clone()) }) }
         out.push(Item { icon: I_COPY, label: l.say("Копировать", "Copy"), hint: "Ctrl+C", msg: .Copy, gap: !m.many })
         out.push(Item { icon: I_CUT, label: l.say("Вырезать", "Cut"), hint: "Ctrl+X", msg: .Cut })
         if !m.many { out.push(Item { icon: I_RENAME, label: l.say("Переименовать…", "Rename…"), hint: "F2", msg: .Rename }) }
         out.push(Item { icon: I_DOCUMENT, label: l.say("Скопировать путь", "Copy the path"), msg: .CopyPath, gap: true })
         if folder { out.push(Item { icon: I_MARK, label: l.say("В закладки", "Add to bookmarks"), msg: .AddMark }) }
-        if !m.many { out.push(Item { icon: I_PANE, label: if a.peek { l.say("Спрятать просмотр", "Hide the preview") } else { l.say("Показать просмотр", "Show the preview") }, hint: l.say("Пробел", "Space"), msg: .Peek }) }
+        if !path.is_empty() && !folder && fm.archive_kind(short_name(path)) is .Some(_) { out.push(Item { icon: I_ZIP, label: l.say("Распаковать сюда", "Unpack here"), msg: .Unpack, gap: true }) }
+        else {
+            out.push(Item { icon: I_ZIP, label: l.say("Сжать в .zip", "Pack into .zip"), msg: .Pack(".zip"), gap: true })
+            out.push(Item { icon: I_ZIP, label: l.say("Сжать в .tar.xz", "Pack into .tar.xz"), msg: .Pack(".tar.xz") })
+        }
+        if !m.many { out.push(Item { icon: I_PANE, label: if a.peek { l.say("Спрятать просмотр", "Hide the preview") } else { l.say("Показать просмотр", "Show the preview") }, hint: l.say("Пробел", "Space"), msg: .Peek, gap: true }) }
+        out.push(Item { icon: I_INFO, label: l.say("Свойства", "Properties"), hint: "Alt+Enter", msg: .Properties })
         out.push(Item { icon: I_TRASH, label: l.say("В корзину", "Move to trash"), hint: "Delete", msg: .Trash, gap: true })
         return move out
     }
@@ -56,12 +69,23 @@ priv fn menu_items(a: App, m: Menu) -> Vec<Item> {
     out.push(Item { icon: I_NEW, label: l.say("Новая папка…", "New folder…"), hint: "Ctrl+Shift+N", msg: .NewFolder })
     out.push(Item { icon: I_PASTE, label: l.say("Вставить", "Paste"), hint: "Ctrl+V", msg: .Paste })
     out.push(Item { icon: I_PLUS, label: l.say("Новая вкладка", "New tab"), hint: "Ctrl+T", msg: .NewTab, gap: true })
+    out.push(Item { icon: I_PANE, label: l.say("Новое окно", "New window"), hint: "Ctrl+N", msg: .NewWindow })
     out.push(Item { icon: I_TERMINAL, label: l.say("Открыть терминал здесь", "Open a terminal here"), msg: .Terminal })
     out.push(Item { icon: I_MARK, label: l.say("В закладки", "Add to bookmarks"), hint: "Ctrl+D", msg: .AddMark })
     out.push(Item { icon: I_DOCUMENT, label: l.say("Скопировать путь", "Copy the path"), msg: .CopyPath })
     if a.done.can_undo() { out.push(Item { icon: I_RESTORE, label: l.say("Отменить действие", "Undo"), hint: "Ctrl+Z", msg: .Undo, gap: true }) }
+    if a.grid {
+        // A list has its column titles for this.
+        let keys: [(fm.SortKey, str); 4] = [(.Name, l.say("По имени", "By name")), (.Size, l.say("По размеру", "By size")), (.Modified, l.say("По дате", "By date")), (.Kind, l.say("По типу", "By type"))]
+        for i in 0..4u64 {
+            let (key, label) = keys[i]
+            let now = a.opts.key == key
+            out.push(Item { icon: if now { I_TICK } else { "" }, label: label.clone(), hint: if !now { "" } else if a.opts.descending { "↓" } else { "↑" }, msg: .Sort(key), gap: i == 0 })
+        }
+    }
     let eye = if a.opts.show_hidden { l.say("Спрятать скрытые файлы", "Hide hidden files") } else { l.say("Показать скрытые файлы", "Show hidden files") }
     out.push(Item { icon: I_EYE, label: move eye, hint: "Ctrl+H", msg: .ToggleHidden, gap: true })
+    out.push(Item { icon: I_INFO, label: l.say("Свойства папки", "Folder properties"), hint: "Alt+Enter", msg: .Properties })
     move out
 }
 
@@ -133,7 +157,7 @@ priv fn name_prompt(p: Prompt, edit: ui.TextField, k: Ink, lang: fm.Lang, mut v:
     let main = v.style(ui.Style { radius: 8.0, bg: .Some(k.accent), hover_bg: .Some(ui.Color.over_srgb(k.accent, k.text, 0.12)) })
     let plain_text = v.style(text_style(13.0, 0, k.text))
     let main_text = v.style(text_style(13.0, ui.FACE_SEMIBOLD, k.on_accent))
-    let renaming = p.renaming is .Some(_)
+    let renaming = p.renaming is .Some(_) || p.mark is .Some(_)
     v.col("prompt", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cover }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Dismiss)
         v.key(.Enter, ui.Mods {}, .SubmitName)

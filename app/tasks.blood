@@ -4,7 +4,7 @@
 namespace fm.app
 
 @derive(Copy, Eq)
-pub enum TaskKind { Mount, Unmount, Erase }
+pub enum TaskKind { Mount, Unmount, Erase, Pack, Unpack }
 
 pub struct Task { pub dir: str, pub kind: TaskKind, pub about: str }
 

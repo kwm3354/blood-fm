@@ -82,3 +82,22 @@ pub fn typed_path(text: str, home: str, here: str) -> str {
     let path = if t.starts_with("/") { t.clone() } else { std.path.join(here, t) }
     if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
 }
+
+/// What the command line asks for: a folder, and the files to choose in it.
+pub struct Wish { pub dir: str, pub names: Vec<str>, pub props: bool }
+
+/// `FOLDER`, `FILE`, `--select FILE...` or `--properties FILE...`. Addresses such as `file:///a` work too.
+pub fn start_wish(args: Vec<str>, home: str, bin: str) -> Wish needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let asks = args.len() > 0 && (args[0] == "--select" || args[0] == "--properties")
+    for i in (if asks { 1u64 } else { 0u64 })..args.len() { paths.push(typed_path(args[i], home, std.sys.Fs.resolve(".") ?? home)) }
+    if paths.is_empty() { return Wish { dir: home.clone(), names: [], props: false } }
+    if args[0].starts_with("trash:") { return Wish { dir: bin.clone(), names: [], props: false } }
+    let whole = std.sys.Fs.resolve(paths[0]) ?? paths[0].clone()
+    let is_file = try { std.sys.Fs.stat(whole)?.kind != std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if !asks && !is_file { return Wish { dir: move whole, names: [], props: false } }
+    let dir = std.path.parent(paths[0]) ?? "/"
+    let names: Vec<str> = []
+    for p in paths { if (std.path.parent(p) ?? "/") == dir { names.push(std.path.file_name(p) ?? "") } }
+    Wish { dir: std.sys.Fs.resolve(dir) ?? dir.clone(), names: move names, props: args[0] == "--properties" }
+}

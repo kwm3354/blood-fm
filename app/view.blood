@@ -95,9 +95,10 @@ priv fn tile(a: App, k: Ink, r: u64, l: Lay, area: Area, mut v: ui.View<Msg>) {
     let name = v.style(ui.Style { text_align: .Some(.Center), ..text_style(13.0, 0, k.text) })
     let w = l.cell_w - 20.0
     let pic_h = l.line_h - 54.0
-    let full = v.measure_text(e.name, font)
-    let per = std.num.max((std.text.char_count(e.name).to_f32() * w / std.num.max(full, 1.0) * 0.94).to_u64(), 4)
-    let (top, bottom) = if full <= w { (e.name.clone(), "") } else { two_lines(e.name, per) }
+    let called = short_name(e.name)
+    let full = v.measure_text(called, font)
+    let per = std.num.max((std.text.char_count(called).to_f32() * w / std.num.max(full, 1.0) * 0.94).to_u64(), 4)
+    let (top, bottom) = if full <= w { (called.clone(), "") } else { two_lines(called, per) }
     v.col_ix(r, ui.Box { w: .Fixed(l.cell_w - 4.0), h: .Fixed(l.line_h - 4.0), align: .Center, style: box }) { mut v =>
         v.row("pic", ui.Box { w: .Fixed(w), h: .Fixed(pic_h), align: .Center, justify: .Center }) { mut v =>
             if !preview(a, e, true, w - 4.0, pic_h - 6.0, mut v) {
@@ -143,7 +144,10 @@ priv fn file_row(a: App, k: Ink, r: u64, area: Area, mut v: ui.View<Msg>) {
     let name = v.style(text_style(13.5, 0, k.text))
     let ending = v.style(text_style(13.5, 0, if a.marks[r] { k.mid } else { k.muted }))
     let dim = v.style(ui.Style { text_align: .Some(.Right), ..text_style(12.5, 0, if a.marks[r] { k.mid } else { k.muted }) })
-    let shown = fit(e.name, name_room(area.w), font, mut v)
+    let inner = inner_folder(e.name)
+    let room = name_room(area.w)
+    let shown = fit(short_name(e.name), if inner.is_empty() { room } else { room * 0.62 }, font, mut v)
+    let where = if inner.is_empty() { "" } else { fit(inner, std.num.max(room - v.measure_text(shown, font) - 14.0, 40.0), ui.Font.sized(12.5, 0), mut v) }
     // A name cut very short can lose a part of its extension, and then it is drawn whole.
     let ext = if is_dir || badge(e.name).is_empty() { "" } else { whole_ending(shown, ".${std.path.extension(e.name) ?? ""}") }
     v.row_at("row", r, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 12.0, style: row }) { mut v =>
@@ -154,6 +158,10 @@ priv fn file_row(a: App, k: Ink, r: u64, area: Area, mut v: ui.View<Msg>) {
         v.row("name", ui.Box { align: .Center }) { mut v =>
             v.text("stem", shown[0..shown.len() - ext.len()], name)
             if !ext.is_empty() { v.text("ext", ext, ending) }
+            if !where.is_empty() {
+                v.spacer("apart", .Fixed(12.0), .Fixed(1.0))
+                v.text("where", where, v.style(text_style(12.5, 0, if a.marks[r] { k.mid } else { k.muted })))
+            }
         }
         if shows_size(area.w) { size_cell(a, k, e, a.marks[r], mut v) }
         if shows_date(area.w) { v.text_box("date", if a.heads.is_empty() { human_date(e.modified_ns, a.zone, a.lang) } else { short_date(e.modified_ns, a.clock, a.zone, a.lang) }, .Fixed(DATE_W), .Hug, dim) }
@@ -216,6 +224,7 @@ priv fn nothing_here(a: App, k: Ink, area: Area, mut v: ui.View<Msg>) {
     let title = v.style(ui.Style { text_align: .Some(.Center), ..text_style(16.0, ui.FACE_SEMIBOLD, k.mid) })
     let note = v.style(ui.Style { text_align: .Some(.Center), ..text_style(13.0, 0, k.muted) })
     let (head, tail) = if a.unread { (a.status.clone(), "") }
+        else if a.hunting() { (a.lang.say("Ищу…", "Looking…"), a.lang.say("Просматриваю папки внутри этой", "Going through the folders inside this one")) }
         else if !a.filter.is_empty() { (a.lang.say("Ничего не найдено", "Nothing found"), a.lang.say("Esc закроет поиск", "Esc closes the search")) }
         else if a.in_bin() { (a.lang.say("Корзина пуста", "The trash is empty"), "") }
         else if !a.entries.is_empty() { (a.lang.say("Здесь только скрытые файлы", "Only hidden files here"), a.lang.say("Ctrl+H покажет их", "Ctrl+H shows them")) }
@@ -310,7 +319,7 @@ priv fn details(a: App, k: Ink, mut v: ui.View<Msg>) {
             }
             v.spacer("gap", .Fill, .Fixed(14.0))
             let title = v.style(text_style(15.5, ui.FACE_SEMIBOLD, k.text))
-            let (one, two) = two_lines(e.name, 25)
+            let (one, two) = two_lines(short_name(e.name), 25)
             v.text("name", one, title)
             if !two.is_empty() { v.text("name2", two, title) }
             v.spacer("gap2", .Fill, .Fixed(8.0))
@@ -319,7 +328,7 @@ priv fn details(a: App, k: Ink, mut v: ui.View<Msg>) {
                 if a.counts.lookup(count_key(a, e)) is .Some(n) { fact("inside", a.lang.say("Внутри", "Inside"), files_or_empty(n, a.lang), k, mut v) }
             } else { fact("size", a.lang.say("Размер", "Size"), human_size(e.size, a.lang), k, mut v) }
             fact("date", a.lang.say("Изменён", "Modified"), human_date(e.modified_ns, a.zone, a.lang), k, mut v)
-            fact("where", a.lang.say("Папка", "Folder"), a.title_of(a.hist.current), k, mut v)
+            fact("where", a.lang.say("Папка", "Folder"), if inner_folder(e.name).is_empty() { a.title_of(a.hist.current) } else { inner_folder(e.name) }, k, mut v)
         } else {
             let note = v.style(ui.Style { text_align: .Some(.Center), ..text_style(13.0, 0, k.muted) })
             v.spacer("gap", .Fill, .Fixed(170.0))
@@ -366,14 +375,19 @@ priv fn footer(a: App, k: Ink, mut v: ui.View<Msg>) {
     v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(k.line) }) })
     v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 12.0, style: foot }) { mut v =>
         if a.jobs.is_empty() {
-            v.text_box("status", if a.status.is_empty() { files_or_empty(a.rows.len(), a.lang) } else { a.status.clone() }, if a.status.is_empty() { .Fill } else { .Hug }, .Hug, dim)
-            if !a.status.is_empty() && a.status == a.offer && a.done.can_undo() {
+            v.text_box("status", if !a.busy.is_empty() { a.busy.clone() } else if a.status.is_empty() { hunt_text(a) } else { a.status.clone() }, if a.status.is_empty() && a.busy.is_empty() { .Fill } else { .Hug }, .Hug, dim)
+            if !a.busy.is_empty() {
+                v.row("halt", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(k.lit(k.bg)) }) }) { mut v =>
+                    v.on_click(.StopArchives)
+                    v.text("label", a.lang.say("Остановить", "Stop"), v.style(text_style(12.5, ui.FACE_MEDIUM, k.accent)))
+                }
+            } else if !a.status.is_empty() && a.status == a.offer && a.done.can_undo() {
                 v.row("undo", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 6.0, bg: .Some(k.bg), hover_bg: .Some(k.lit(k.bg)) }) }) { mut v =>
                     v.on_click(.Undo)
                     v.text("label", a.lang.say("Отменить", "Undo"), v.style(text_style(12.5, ui.FACE_MEDIUM, k.accent)))
                 }
             }
-            if !a.status.is_empty() { v.spacer("push", .Fill, .Fixed(1.0)) }
+            if !a.status.is_empty() || !a.busy.is_empty() { v.spacer("push", .Fill, .Fixed(1.0)) }
             if a.picked > 0 {
                 let size = a.picked_size()
                 let what = if size > 0 { ", ${human_size(size, a.lang)}" } else { "" }
@@ -416,10 +430,12 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
             }
         }
         pointer_layer(a, k, mut v)
-        if a.menu is .None && a.prompt is .None && a.confirm is .None && a.ask is .None { tool_hint(a, k, mut v) }
+        if a.menu is .None && a.prompt is .None && a.confirm is .None && a.ask is .None && a.chooser is .None && a.props is .None { tool_hint(a, k, mut v) }
         // The prompt keeps the keyboard to itself, so Ctrl+C there copies text.
         if a.prompt is .Some(p) { name_prompt(p, a.edit, k, a.lang, mut v) }
         else if a.confirm is .Some(c) { erase_prompt(c, k, a.lang, mut v) }
+        else if a.chooser is .Some(c) { chooser(a, c, k, mut v) }
+        else if a.props is .Some(p) { props_card(a, p, k, mut v) }
         else if a.ask is .Some(q) { clash_prompt(a, q, k, mut v) }
         else if a.menu is .Some(m) { context_menu(a, k, m, mut v) }
         else { shortcuts(a, mut v) }

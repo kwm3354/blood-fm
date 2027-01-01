@@ -4,8 +4,15 @@ Name=Blood Files
 Name[ru]=Файлы Blood
 Comment=Fast file manager
 Comment[ru]=Быстрый файловый менеджер
-Exec=@BIN@ %f
-Icon=blood-fm
+Exec=@BIN@ %u
+Icon=@ICON@
 Terminal=false
 Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
 StartupWMClass=Blood-fm
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New window
+Name[ru]=Новое окно
+Exec=@BIN@

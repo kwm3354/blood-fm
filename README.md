@@ -38,15 +38,18 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 - A preview pane with a large picture and the facts about the file.
 - When sorted by date, files are grouped by day, and a bar under each size shows what takes up the space.
 - Tabs.
-- Disks and bookmarks in the sidebar. The bookmarks are shared with Nautilus.
+- Disks and bookmarks in the sidebar. The bookmarks are shared with Nautilus, and you can rename and reorder them.
+- Can be the default file manager, including for "Show in folder" in browsers and other programs.
 - Undo and redo for pasting, renaming, new folders and the trash.
 - A question when a pasted name is already taken: keep both, replace or skip.
+- "Open with", and properties with the size of a folder.
+- Packing into zip and tar.xz, unpacking zip, tar, gz, xz, zst and bz2. This runs in the background and finishes even if you close the window.
 - Light and dark, following the system.
 - Copy, move and paste files, including to and from other programs. This runs in the background, with progress and cancel.
 - Drag and drop inside the window and to other programs, rectangle selection, `Ctrl` and `Shift`.
 - The list updates by itself when files in the open folder change.
 - New folder, rename, trash with restore and empty, right-click menu.
-- Search in the current folder: just start typing. `file 2` is sorted before `file 10`.
+- Search in the open folder and everything below it: just start typing. `file 2` is sorted before `file 10`.
 - English and Russian interface, chosen by the system language.
 
 | Keys | Action |
@@ -56,8 +59,10 @@ blood-fm builds only the rows on screen, and makes previews only for those.
 | `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
 | `Space` | preview pane |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | new tab / close / reopen |
+| `Ctrl+N` | new window |
 | `Ctrl+PgUp` / `Ctrl+PgDn`, `Alt+1`…`Alt+9` | switch tabs |
 | `Ctrl+F`, `Ctrl+L` | find, type a path |
+| `Alt+Enter` | properties |
 | `Ctrl+D` | bookmark this folder |
 | `Ctrl` with `+`, `-` or the wheel | tile size |
 | `Ctrl+A`, `Esc` | select all, select nothing |
@@ -84,6 +89,8 @@ Tested only on Ubuntu 24.04 with X11 and Blood 0.0.30. The language changes quic
    ./install.sh
    ```
 
+To open folders and "Show in folder" from other programs in blood-fm, run `./make-default.sh`. It changes settings only for your user and needs `python3-gi`. `./make-default.sh --undo` puts the old file manager back. If Nautilus is already running, "Show in folder" goes to it until it quits.
+
 On a CPU without AVX2, put `BLOOD_CPU=generic` before the `blood` commands. The official 0.0.30 compiler for Linux does not start on such a CPU ([issue](https://github.com/anomalyco/blood/issues/4092)), so you have to build the compiler itself with that setting too.
 
 Previews need `gdk-pixbuf-thumbnailer`, `ffmpeg` (video) and `evince-thumbnailer` (PDF). Without them you get icons.
@@ -92,7 +99,8 @@ Tests: `blood test fm app`.
 
 ## Not there yet
 
-- Search in subfolders, archives, "Open with", properties. The core for them is in `fm/`, the window doesn't use it yet. The full comparison with Nautilus is in [docs/nautilus.ru.md](docs/nautilus.ru.md) (in Russian).
+- 7z and rar archives, and archives with a password.
+- Changing permissions: the properties only show them. The full comparison with Nautilus is in [docs/nautilus.ru.md](docs/nautilus.ru.md) (in Russian).
 - Wayland: the file clipboard and drag and drop work only on X11.
 - On a network drive, changes made from another computer show up only after `F5`.
 - The preview cache, `~/.cache/blood-fm`, is never cleaned up.

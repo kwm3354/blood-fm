@@ -90,9 +90,24 @@ pub enum Msg {
     Redo
     /// Deletes the chosen files past the trash, after a question.
     EraseNow
+    /// From a search result to the folder it lies in.
+    Reveal
+    OpenWith
+    UseApp(u64)
+    StepApp(i64)
+    ScrollApps(i64)
+    AlwaysApp
+    Properties
+    Unpack
+    /// `.zip` or `.tar.xz`.
+    Pack(str)
+    StopArchives
     /// What to do with files whose names are taken.
     Resolve(fm.Conflict)
     DropMark(u64)
+    MoveMark { place: u64, up: bool }
+    NameMark(u64)
+    NewWindow
 }
 
 @derive(Copy)
@@ -102,6 +117,8 @@ pub struct Menu { pub x: f32, pub y: f32, pub on_file: bool, pub many: bool, pub
 pub struct Prompt {
     pub text: str
     pub renaming: Option<str> = .None
+    /// The folder of the bookmark being renamed. The folder itself keeps its name.
+    pub mark: Option<str> = .None
     pub error: str = ""
 }
 
@@ -115,6 +132,9 @@ pub struct Confirm {
 
 /// A paste that would meet files with the same names, waiting for an answer.
 pub struct Ask { pub spec: fm.JobSpec, pub clashes: Vec<fm.Clash> }
+
+/// Files waiting to be packed, or with an empty `format` an archive to unpack. Packed `names` lie in `folder`.
+pub struct Squeeze { pub format: str, pub folder: str, pub names: Vec<str> }
 
 @derive(Copy, Eq)
 pub enum Turn { None, Undo, Redo }
@@ -218,6 +238,11 @@ pub struct App {
     /// The folder to bookmark, or to forget.
     pub add_mark: Option<str> = .None
     pub drop_mark: Option<str> = .None
+    /// A bookmark to move up (`true`) or down, or to give another name.
+    pub move_mark: Option<(str, bool)> = .None
+    pub name_mark: Option<(str, str)> = .None
+    /// A folder waiting to be opened in a window of its own.
+    pub window: Option<str> = .None
     /// Tiles with previews instead of a list.
     pub grid: bool = false
     pub thumbs: Map<str, Thumb> = Map.new()
@@ -247,6 +272,21 @@ pub struct App {
     pub turn: Turn = .None
     /// The status line this is about offers to undo.
     pub offer: str = ""
+    /// How many of `entries` are the folder's own; the rest came from `hunt`.
+    pub own: u64 = 0
+    pub hunt: Option<fm.Search> = .None
+    /// How much of what `hunt` found is in `entries`.
+    pub taken: u64 = 0
+    /// Files waiting for the list of programs.
+    pub ask_apps: Vec<str> = []
+    pub chooser: Option<Chooser> = .None
+    /// The chosen line of `chooser`.
+    pub use_app: Option<u64> = .None
+    pub props: Option<Props> = .None
+    pub squeeze: Vec<Squeeze> = []
+    /// What the archive programs are doing now.
+    pub busy: str = ""
+    pub stop_busy: bool = false
     /// The open folder could not be read; `status` says why.
     pub unread: bool = false
     /// The open path or name field, with its selection.
@@ -365,39 +405,59 @@ pub fn App.load(mut a: App) needs { std.sys.Fs } {
             []
         }
     }
+    a.own = a.entries.len()
+    hunt_again(mut a)
     relist(mut a)
 }
 
-/// Rereads the folder, keeping what was chosen and the files that were on screen.
-pub fn App.reload(mut a: App) needs { std.sys.Fs } {
-    let kept: Map<str, bool> = Map.new()
+/// What was chosen and on screen, by name, for finding it again in a new list.
+priv struct Kept { names: Map<str, bool>, cursor: str, anchor: str, top: str, within: f32 }
+
+priv fn App.keep(a: App) -> Kept {
+    let names: Map<str, bool> = Map.new()
     for row in 0..a.rows.len() {
-        if a.marks[row] { kept.insert(a.entries[a.rows[row]].name.clone(), true) }
+        if a.marks[row] { names.insert(a.entries[a.rows[row]].name.clone(), true) }
     }
-    let cursor = if a.selected is .Some(r) { a.name_at(r) } else { "" }
-    let anchor = a.name_at(a.anchor)
     let first = a.on_screen().0
-    // At the very top new files should show up, so nothing holds the list there.
-    let top = if a.scroll > 0.0 { a.name_at(first) } else { "" }
-    let within = a.scroll - a.y_of(first)
-    let note = a.status.clone()
-    a.load()
-    if a.status.is_empty() { a.status = move note }
+    Kept {
+        names: move names, cursor: if a.selected is .Some(r) { a.name_at(r) } else { "" }, anchor: a.name_at(a.anchor)
+        // At the very top new files should show up, so nothing holds the list there.
+        top: if a.scroll > 0.0 { a.name_at(first) } else { "" }, within: a.scroll - a.y_of(first)
+    }
+}
+
+priv fn put_back(mut a: App, kept: Kept) {
     for row in 0..a.rows.len() {
-        if kept.contains(a.entries[a.rows[row]].name) {
+        if kept.names.contains(a.entries[a.rows[row]].name) {
             mark(mut a, row, true)
             a.selected = .Some(row)
             a.anchor = row
         }
     }
-    if a.row_named(cursor) is .Some(r) {
+    if a.row_named(kept.cursor) is .Some(r) {
         a.selected = .Some(r)
-        if a.row_named(anchor) is .Some(from) { a.anchor = from }
+        if a.row_named(kept.anchor) is .Some(from) { a.anchor = from }
     }
-    if a.row_named(top) is .Some(r) {
-        a.scroll = a.y_of(r) + within
+    if a.row_named(kept.top) is .Some(r) {
+        a.scroll = a.y_of(r) + kept.within
         clamp_scroll(mut a)
     }
+}
+
+/// Lists the entries again after some were added.
+priv fn relist_keeping(mut a: App) {
+    let kept = a.keep()
+    relist(mut a)
+    put_back(mut a, kept)
+}
+
+/// Rereads the folder, keeping what was chosen and the files that were on screen.
+pub fn App.reload(mut a: App) needs { std.sys.Fs } {
+    let kept = a.keep()
+    let note = a.status.clone()
+    a.load()
+    if a.status.is_empty() { a.status = move note }
+    put_back(mut a, kept)
 }
 
 priv fn arrive(mut a: App) needs { std.sys.Fs } {
@@ -758,10 +818,13 @@ priv fn apply_name(dir: str, name: str, renaming: Option<str>, lang: fm.Lang) ->
 priv fn submit(mut a: App) needs { std.sys.Fs } {
     let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
     let name = p.text.trim()
+    if p.mark is .Some(path) { a.name_mark = .Some((path.clone(), move name)); a.focus = .Files; return }
     let problem = name_problem(name, a.lang)
-    if problem.is_empty() { problem = apply_name(a.hist.current, name, p.renaming, a.lang) }
+    // A file found in a folder below stays there.
+    let dir = if p.renaming is .Some(from) { std.path.parent(from) ?? a.hist.current.clone() } else { a.hist.current.clone() }
+    if problem.is_empty() { problem = apply_name(dir, name, p.renaming, a.lang) }
     if problem.is_empty() {
-        let made = std.path.join(a.hist.current, name)
+        let made = std.path.join(dir, name)
         if p.renaming is .Some(from) { if from != made { a.done.push(fm.renamed_step(from, made)) } } else { a.done.push(.MadeFolder { path: move made }) }
     } else {
         a.prompt = .Some(Prompt { error: move problem, text: p.text.clone(), renaming: p.renaming.clone() })
@@ -841,6 +904,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         .Filter(text) => {
             a.filter = move text
             a.scroll = 0.0
+            hunt_again(mut a)
             relist(mut a)
         }
         .Sort(key) => {
@@ -853,6 +917,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .ToggleHidden => {
             a.opts.show_hidden = !a.opts.show_hidden
+            hunt_again(mut a)
             relist(mut a)
         }
         .Copy => take(mut a, false)
@@ -872,12 +937,20 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.prompt = .None
             a.confirm = .None
             a.ask = .None
+            if a.chooser is .Some(_) || a.props is .Some(_) {
+                // The search stays open behind a window.
+                a.chooser = .None
+                a.props = .None
+                a.focus = .Files
+                return
+            }
             a.typing = .None
             a.focus = .Files
             if a.finding {
                 a.finding = false
                 a.filter = ""
                 a.scroll = 0.0
+                hunt_again(mut a)
                 relist(mut a)
             }
         }
@@ -900,7 +973,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         .Name(text) => {
             let .Some(p) = std.mem.replace(mut a.prompt, .None) else { return }
             a.edit.set(text)
-            a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() })
+            a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone(), mark: p.mark.clone() })
         }
         .SubmitName => submit(mut a)
         .Trash => {
@@ -973,6 +1046,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
             a.focus = .Find
             a.filter = "${a.filter}$text"
             a.scroll = 0.0
+            hunt_again(mut a)
             relist(mut a)
         }
         .Find => {
@@ -989,7 +1063,7 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         .Edit(change) => {
             let _ = a.edit.apply_change(change)
             let text = a.edit.value.clone()
-            if a.prompt is .Some(p) { a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone() }) }
+            if a.prompt is .Some(p) { a.prompt = .Some(Prompt { text: move text, renaming: p.renaming.clone(), mark: p.mark.clone() }) }
             else if a.typing is .Some(_) { a.typing = .Some(move text) }
         }
         .SubmitPath => {
@@ -1037,6 +1111,37 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .PlaceMenu { x, y, place } => if place < a.places.len() { a.menu = .Some(Menu { x, y, on_file: false, many: false, place: .Some(place) }) }
         .Unmount(i) => if i < a.places.len() { a.unmount = .Some(a.places[i].device.clone()) }
+        .Reveal => {
+            let .Some(path) = a.selected_path() else { return }
+            let name = short_name(path)
+            a.hist.go(std.path.parent(path) ?? "/")
+            arrive(mut a)
+            select_name(mut a, name)
+        }
+        .OpenWith => a.ask_apps = a.picked_paths()
+        .UseApp(i) => a.use_app = .Some(i)
+        .StepApp(by) => move_choice(mut a, by)
+        .ScrollApps(by) => scroll_choice(mut a, by)
+        .AlwaysApp => {
+            let .Some(c) = std.mem.replace(mut a.chooser, .None) else { return }
+            c.always = !c.always
+            a.chooser = .Some(move c)
+        }
+        .Properties => open_props(mut a)
+        .Unpack => for path in a.picked_paths() {
+            let .Some(kind) = fm.archive_kind(short_name(path)) else { continue }
+            if !kind.missing().is_empty() { a.status = a.lang.say("Архивы ${badge(path)} пока не поддерживаются", "${badge(path)} archives aren't supported yet"); continue }
+            a.squeeze.push(Squeeze { format: "", folder: std.path.parent(path) ?? "/", names: [path.clone()] })
+        }
+        .Pack(format) => {
+            if a.locked() || a.picked == 0 { return }
+            let names = a.picked_names()
+            let folder = a.hist.current.clone()
+            // One file found below is packed where it lies.
+            if a.selected_path() is .Some(path) { names = [short_name(path)]; folder = std.path.parent(path) ?? "/" }
+            a.squeeze.push(Squeeze { format: move format, folder: move folder, names: move names })
+        }
+        .StopArchives => a.stop_busy = true
         .Undo => a.turn = .Undo
         .Redo => a.turn = .Redo
         .EraseNow => {
@@ -1045,6 +1150,15 @@ pub fn update(mut a: App, move msg: Msg) needs { std.sys.Fs } {
         }
         .Resolve(how) => resolve(mut a, how)
         .AddMark => a.add_mark = .Some(a.selected_path() ?? a.hist.current.clone())
+        .MoveMark { place, up } => if place < a.places.len() { a.move_mark = .Some((a.places[place].path.clone(), up)) }
+        .NameMark(i) => {
+            if i >= a.places.len() { return }
+            let name = a.places[i].name.clone()
+            edit_text(mut a, name, name.len())
+            a.prompt = .Some(Prompt { text: move name, mark: .Some(a.places[i].path.clone()) })
+            a.focus = .Prompt
+        }
+        .NewWindow => a.window = .Some(a.hist.current.clone())
         .DropMark(i) => if i < a.places.len() { a.drop_mark = .Some(a.places[i].path.clone()) }
     }
 }
